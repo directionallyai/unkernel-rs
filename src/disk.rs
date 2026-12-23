@@ -40,7 +40,7 @@ pub(crate) fn file_read_exact_at(file: &File, dst: &mut [u8], off: u64) -> io::R
     }
 }
 
-fn file_write_all_at(file: &File, src: &[u8], off: u64) -> io::Result<()> {
+pub(crate) fn file_write_all_at(file: &File, src: &[u8], off: u64) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;

@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod monitor;
 pub mod net;
 pub mod oci;
+mod ram_map;
 pub mod sandbox;
 mod snapshot;
 pub mod switch;

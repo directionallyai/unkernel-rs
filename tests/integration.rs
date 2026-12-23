@@ -2880,3 +2880,57 @@ fn tcp_console_bridges_guest_console_io() {
         "expected TCP_CON_OK on tcp_console (ready={ready}), got: {got:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn mapped_ram_snapshot_restores_state_privately_and_leaves_the_file_unchanged() {
+    use unkernel_rs::RamSnapshot;
+    let cfg = test_vm_config();
+    let vm = Vm::boot(cfg.clone()).expect("boot");
+    vm.exec(&ExecOptions::shell("echo first-boot > /tmp/marker"))
+        .expect("write marker");
+    let snap = vm.ram_snapshot().expect("capture live RAM snapshot");
+    vm.shutdown();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("checkpoint.ukmap");
+    snap.save_mapped(&path).expect("save mapped");
+    let before = std::fs::read(&path).unwrap();
+
+    let loaded = RamSnapshot::load_mapped(&path, &cfg).expect("load and verify");
+    let first = loaded
+        .restore(None, None)
+        .expect("restore from the mapping");
+    let out = first
+        .exec(&ExecOptions::shell(
+            "cat /tmp/marker; echo changed > /tmp/marker; echo more > /tmp/extra",
+        ))
+        .expect("exec in restored VM");
+    assert_eq!(out.stdout_lossy().trim(), "first-boot");
+    // A second restore of the same mapping starts from the checkpoint, not from the first one's writes.
+    let second = loaded.restore(None, None).expect("second restore");
+    let out = second
+        .exec(&ExecOptions::shell(
+            "cat /tmp/marker; ls /tmp/extra 2>/dev/null || echo no-extra",
+        ))
+        .expect("exec in second VM");
+    assert_eq!(out.stdout_lossy().trim(), "first-boot\nno-extra");
+    first.shutdown();
+    second.shutdown();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the checkpoint file is never written"
+    );
+
+    // A damaged memory image is refused by the verified load.
+    let mut damaged = before.clone();
+    let at = damaged.len() - 4096;
+    damaged[at] ^= 0xff;
+    let bad = dir.path().join("damaged.ukmap");
+    std::fs::write(&bad, &damaged).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(RamSnapshot::load_mapped(&bad, &cfg).is_err());
+}
