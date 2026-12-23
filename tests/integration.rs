@@ -325,6 +325,102 @@ fn cli_serve_ndjson_with_landlock_sandbox() {
     assert!(status.success());
 }
 
+/// One request on a fresh `serve`, with the given extra arguments; returns the ready line and the reply.
+fn serve_once(extra: &[&str], cmd: &str) -> (serde_json::Value, serde_json::Value, String) {
+    let bin = env!("CARGO_BIN_EXE_unkernel-rs");
+    let mut args = vec!["serve", "--offline", "--mem", "128"];
+    args.extend_from_slice(extra);
+    let mut child = Command::new(bin)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn unkernel-rs serve");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read ready");
+    let ready: serde_json::Value = serde_json::from_str(&line).expect("ready JSON");
+    writeln!(
+        stdin,
+        "{{\"id\":1,\"cmd\":{}}}",
+        serde_json::to_string(cmd).unwrap()
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).expect("read reply");
+    let reply: serde_json::Value = serde_json::from_str(&line).expect("reply JSON");
+    writeln!(stdin, "{{\"shutdown\":true}}").unwrap();
+    stdin.flush().unwrap();
+    let mut stderr = String::new();
+    child.wait().expect("wait child");
+    let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
+    (ready, reply, stderr)
+}
+
+#[test]
+fn cli_ram_checkpoint_is_restored_by_serve_and_a_bad_one_falls_back_to_booting() {
+    let bin = env!("CARGO_BIN_EXE_unkernel-rs");
+    let dir = TempDir::new().expect("tempdir");
+    let checkpoint = dir.path().join("ck.ukmap");
+
+    let made = Command::new(bin)
+        .args(["ram-checkpoint", "--offline", "--mem", "128", "--out"])
+        .arg(&checkpoint)
+        .output()
+        .expect("run ram-checkpoint");
+    assert!(
+        made.status.success(),
+        "ram-checkpoint failed: {}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&checkpoint).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "the checkpoint must be private to its owner"
+        );
+    }
+    assert!(!dir.path().join("ck.partial").exists());
+
+    // Restored: the guest answers, and nothing was booted (no "not used" note).
+    let path = checkpoint.to_str().unwrap();
+    let (ready, reply, stderr) = serve_once(&["--ram-snapshot", path], "echo restored");
+    assert_eq!(ready["ready"], true);
+    assert_eq!(reply["stdout"], "restored\n", "stderr: {stderr}");
+    assert!(!stderr.contains("not used"), "stderr: {stderr}");
+    // Two restores of one checkpoint do not see each other's writes.
+    let (_, first, _) = serve_once(&["--ram-snapshot", path], "echo x > /tmp/leak; echo done");
+    assert_eq!(first["exit_code"], 0);
+    let (_, second, _) = serve_once(&["--ram-snapshot", path], "ls /tmp/leak 2>&1; true");
+    assert!(
+        second["stdout"].as_str().unwrap().contains("No such file"),
+        "a later restore saw an earlier one's file: {second}"
+    );
+
+    // A missing or damaged checkpoint boots normally instead of failing.
+    let junk = dir.path().join("junk.ukmap");
+    std::fs::write(&junk, b"not a checkpoint").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&junk, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    for bad in [junk.to_str().unwrap(), "/nonexistent/ck.ukmap"] {
+        let (_, reply, stderr) = serve_once(&["--ram-snapshot", bad], "echo booted");
+        assert_eq!(reply["stdout"], "booted\n", "stderr: {stderr}");
+        assert!(
+            stderr.contains("not used, booting instead"),
+            "stderr: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn persistent_disk_and_snapshot_cow() {
     let dir = TempDir::new().expect("tempdir");

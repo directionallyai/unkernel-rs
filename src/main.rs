@@ -13,7 +13,7 @@ use unkernel_rs::cache::{
     prepare_artifacts_for_cpus,
 };
 use unkernel_rs::{
-    ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig,
+    ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig, RamSnapshot,
     SwitchAttachment, VirtualSwitch, Vm, VmConfig, VmSnapshot, open_audit_file, peak_rss_mib,
     terminal_approval_callback,
 };
@@ -465,6 +465,21 @@ enum Commands {
     Serve {
         #[command(flatten)]
         vm: CommonVmArgs,
+
+        /// Start by restoring this mapped RAM checkpoint (made by `ram-checkpoint`) instead of booting Linux. Mapped,
+        /// not read: the restore costs tens of milliseconds. If the file cannot be used the VM is booted normally.
+        #[arg(long)]
+        ram_snapshot: Option<PathBuf>,
+    },
+
+    /// Boot Linux once and write a mapped RAM checkpoint for `serve --ram-snapshot` (run it at install time)
+    RamCheckpoint {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+
+        /// Where to write the checkpoint (a private file, replaced atomically)
+        #[arg(long)]
+        out: PathBuf,
     },
 
     /// Start a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
@@ -668,7 +683,8 @@ fn run() -> Result<i32> {
             vm, user, cwd, env, timeout_ms, stdin, json, show_diff, commit_cow, cmd,
         ),
         Commands::Shell { vm, user, cwd } => cmd_shell(vm, user, cwd),
-        Commands::Serve { vm } => cmd_serve(vm),
+        Commands::Serve { vm, ram_snapshot } => cmd_serve(vm, ram_snapshot),
+        Commands::RamCheckpoint { vm, out } => cmd_ram_checkpoint(vm, out),
         Commands::Mcp { vm, snapshot_dir } => {
             let cfg = vm.to_vm_config()?;
             unkernel_rs::mcp::run_mcp_stdio_in(cfg, snapshot_dir)?;
@@ -1087,11 +1103,65 @@ fn write_json_line(out: &Arc<Mutex<io::Stdout>>, value: &impl Serialize) -> Resu
     Ok(())
 }
 
-fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
+/// Restore the VM from a mapped RAM checkpoint when one is given and usable, otherwise boot it. The checkpoint is
+/// mapped without re-reading its memory image (`ram-checkpoint` verified it when it was made), so this is only the
+/// pages the guest touches. Any problem with the file falls back to a normal boot.
+fn boot_or_restore(cfg: VmConfig, checkpoint: Option<&std::path::Path>) -> Result<Vm> {
+    if let Some(path) = checkpoint {
+        let restored = RamSnapshot::load_mapped_unverified(path, &cfg)
+            .and_then(|snap| snap.restore(Some(cfg.net.clone()), Some(cfg.monitor.clone())));
+        match restored {
+            Ok(vm) => return Ok(vm),
+            Err(e) => eprintln!(
+                "unkernel-rs: RAM checkpoint {} not used, booting instead: {e:#}",
+                path.display()
+            ),
+        }
+    }
+    Vm::boot(cfg)
+}
+
+fn cmd_ram_checkpoint(vm_args: CommonVmArgs, out: PathBuf) -> Result<i32> {
+    let cfg = vm_args.to_vm_config()?;
+    let started = Instant::now();
+    let vm = Vm::boot(cfg.clone())?;
+    // Let the guest's command daemon come up and go idle before the checkpoint is taken.
+    vm.exec(&ExecOptions::shell("true"))?;
+    let snapshot = vm.ram_snapshot()?;
+    vm.shutdown();
+    let tmp = out.with_extension("partial");
+    let _ = std::fs::remove_file(&tmp);
+    snapshot.save_mapped(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The loader only maps a file this user owns and nobody else can write.
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    // Verify once, here: read the whole image against its checksum, then prove it restores and answers.
+    let loaded = RamSnapshot::load_mapped(&tmp, &cfg)?;
+    let probe = loaded.restore(Some(cfg.net.clone()), None)?;
+    let reply = probe.exec(&ExecOptions::shell("echo checkpoint-ok"))?;
+    probe.shutdown();
+    if !reply.stdout_lossy().contains("checkpoint-ok") {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("the checkpoint was written but a restored VM did not answer");
+    }
+    std::fs::rename(&tmp, &out)?;
+    println!(
+        "RAM checkpoint {} written and verified in {} ms ({} MiB of pages kept)",
+        out.display(),
+        started.elapsed().as_millis(),
+        snapshot.saved_bytes() >> 20
+    );
+    Ok(0)
+}
+
+fn cmd_serve(vm_args: CommonVmArgs, ram_snapshot: Option<PathBuf>) -> Result<i32> {
     let out = Arc::new(Mutex::new(io::stdout()));
     let ready_gate = Arc::new(AtomicBool::new(false));
     let cfg = vm_args.to_vm_config_with_serve_out(Some(out.clone()), Some(ready_gate.clone()))?;
-    let mut vm = Arc::new(Vm::boot(cfg)?);
+    let mut vm = Arc::new(boot_or_restore(cfg, ram_snapshot.as_deref())?);
     let mut snapshots: HashMap<String, VmSnapshot> = HashMap::new();
     let timings = vm.timings();
     let sb = vm.sandbox_status().clone();

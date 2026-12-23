@@ -123,5 +123,44 @@ try:
     proc.wait(10)
 except Exception:
     proc.kill()
+# Informational (never fails the probe, since guests boot normally without one): the install-time RAM checkpoint,
+# and how fast a guest comes up from it compared with booting.
+if not failures:
+    import os
+    import tempfile
+
+    flags = ["--net", "--allow-lan", "--cpus", "2", "--mem", "512", "--distro-file", image]
+    with tempfile.TemporaryDirectory() as scratch:
+        os.chmod(scratch, 0o700) if os.name == "posix" else None
+        checkpoint = os.path.join(scratch, "ram.ukmap")
+        t = time.time()
+        made = subprocess.run([binary, "ram-checkpoint", *flags, "--out", checkpoint], capture_output=True, text=True, timeout=600)
+        if made.returncode != 0:
+            print(f"      RAM checkpoint: not made on this host ({(made.stderr or made.stdout).strip()[-200:]})", flush=True)
+        else:
+            print(f"      RAM checkpoint: made in {time.time() - t:.1f} s ({os.path.getsize(checkpoint) >> 20} MiB apparent)", flush=True)
+            for label, extra in (("boot", []), ("restore", ["--ram-snapshot", checkpoint])):
+                xs, seen, note = [], "", ""
+                for _ in range(3):
+                    t = time.time()
+                    p = subprocess.Popen([binary, "serve", *flags, *extra], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True)
+                    p.stdin.write(json.dumps({"id": 1, "program": "uname", "args": ["-m"]}) + "\n")
+                    p.stdin.flush()
+                    while True:
+                        line = p.stdout.readline()
+                        if not line:
+                            break
+                        data = json.loads(line)
+                        if data.get("id") == 1 and "event" not in data:
+                            seen = data.get("stdout", "").strip()
+                            break
+                    xs.append((time.time() - t) * 1000)
+                    p.kill()
+                    note = p.stderr.read()
+                    p.wait()
+                used = "not used" not in note
+                print(f"      serve -> first reply, {label}: median {statistics.median(xs):.0f} ms  uname={seen!r}"
+                      + ("" if label == "boot" or used else "  (checkpoint NOT used: fell back to boot)"), flush=True)
 print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'all checks passed'}", flush=True)
 sys.exit(1 if failures else 0)
