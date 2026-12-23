@@ -3162,7 +3162,7 @@ fn run_forked_task(
 ///
 /// Sharing one `Engine` across boots/branches avoids repeated Cranelift/runtime initialization
 /// and allows compiled `Module`s to be reused directly from memory.
-fn shared_engine() -> Result<Engine> {
+pub fn shared_engine() -> Result<Engine> {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     if let Some(eng) = ENGINE.get() {
         return Ok(eng.clone());

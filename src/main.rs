@@ -16,7 +16,7 @@ use unkernel_rs::{
     SwitchAttachment, VirtualSwitch, Vm, VmConfig, VmSnapshot, open_audit_file, peak_rss_mib,
     terminal_approval_callback,
 };
-use wasmtime::{Config, Engine, Result, bail};
+use wasmtime::{Result, bail};
 
 const MAX_STDIN_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SERVE_WORKERS: usize = 32;
@@ -683,12 +683,9 @@ fn run() -> Result<i32> {
 }
 
 fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
-    let mut wt_cfg = Config::new();
-    wt_cfg.wasm_threads(true);
-    wt_cfg.shared_memory(true);
-    wt_cfg.wasm_simd(true);
-    wt_cfg.epoch_interruption(true);
-    let engine = Engine::new(&wt_cfg)?;
+    // Must be the engine VMs boot with: native code compiled under any other configuration is rejected at
+    // start-up and compiled again, which is the cost `fetch` exists to pay at install time.
+    let engine = unkernel_rs::host::shared_engine()?;
 
     let cache_root = args.cache_dir.clone().unwrap_or_else(default_cache_dir);
     let distro = if args.distro == "none" {

@@ -20,6 +20,13 @@ pub(crate) fn oci_recipe_key(identity: &str) -> Option<ring::hmac::Key> {
 /// Pinned upstream `unkernel` release verified with this host ABI.
 pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261130-3ef745b";
 
+/// The pinned `unkernel.wasm`, when this binary was built with the `embed-kernel` feature.
+#[cfg(feature = "embed-kernel")]
+static EMBEDDED_BUNDLE: Option<&[u8]> =
+    Some(include_bytes!(concat!(env!("OUT_DIR"), "/unkernel.wasm")));
+#[cfg(not(feature = "embed-kernel"))]
+static EMBEDDED_BUNDLE: Option<&[u8]> = None;
+
 /// Expected SHA-256 of `unkernel.wasm` for `DEFAULT_UNKERNEL_VERSION`.
 pub const DEFAULT_BUNDLE_SHA256: &str =
     "a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab";
@@ -449,6 +456,22 @@ fn resolve_bundle(
     let ver_dir = cache_root.join(format!("v{version}"));
     let cached = ver_dir.join("unkernel.wasm");
     let expected_sha = bundle_pin(version)?;
+    // A kernel built into the binary needs no download: the build checked it against the pin.
+    if version == DEFAULT_UNKERNEL_VERSION
+        && let Some(embedded) = EMBEDDED_BUNDLE
+    {
+        if native::verified_at_install(&cached, &expected_sha) {
+            return Ok((cached, Some(expected_sha)));
+        }
+        fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
+        native::make_private_dir(&ver_dir);
+        let mut tmp = tempfile::NamedTempFile::new_in(&ver_dir)?;
+        tmp.write_all(embedded)?;
+        tmp.persist(&cached)
+            .with_context(|| format!("write {}", cached.display()))?;
+        native::record_install_verified(&cached, &expected_sha);
+        return Ok((cached, Some(expected_sha)));
+    }
     if fs::metadata(&cached).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUNDLE_BYTES) {
         if native::verified_at_install(&cached, &expected_sha) {
             return Ok((cached, Some(expected_sha)));

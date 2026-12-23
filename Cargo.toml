@@ -41,6 +41,14 @@ wasmparser = { version = "0.254.2", default-features = false, features = ["std"]
 wasmtime = { version = "48.0.10", default-features = false, features = ["cranelift", "parallel-compilation", "runtime", "std", "threads"] }
 webpki-roots = "0.26"
 
+[features]
+# Carry the pinned kernel inside the binary (downloaded and hash-checked at build time).
+embed-kernel = []
+
+[build-dependencies]
+sha2 = "0.10"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
