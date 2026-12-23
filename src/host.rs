@@ -801,6 +801,34 @@ impl std::fmt::Debug for RamSnapshot {
     }
 }
 
+/// Ask the filesystem to keep unwritten ranges of `file` as holes. Best effort: filesystems without sparse files
+/// (FAT, some network shares) refuse, and the file is then simply fully allocated.
+#[cfg(windows)]
+fn mark_sparse(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    let mut returned = 0u32;
+    // SAFETY: the handle is valid for the call; FSCTL_SET_SPARSE takes no buffers (the default sets the flag).
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as _,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 impl RamSnapshot {
     /// Total uncompressed bytes stored across non-free 4 KiB page runs.
     pub fn saved_bytes(&self) -> usize {
@@ -929,6 +957,10 @@ impl RamSnapshot {
             let mut file = options
                 .open(&tmp)
                 .with_context(|| format!("create RAM snapshot file {}", tmp.display()))?;
+            // NTFS only leaves the unwritten range unallocated when the file is marked sparse first; otherwise the
+            // first write far into the file zero-fills everything before it (512 MiB for a 512 MiB guest).
+            #[cfg(windows)]
+            let _ = mark_sparse(&file);
             file.write_all(MAPPED_RAM_MAGIC)?;
             file.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
             file.write_all(&header_bytes)?;
