@@ -1,158 +1,128 @@
-name: Release
+name: Release machines files
+
+# Builds the files the Directionally local-machines bridge installs and, when asked, publishes them as a GitHub release:
+# one unkernel-rs binary per host (the pinned kernel built in, `--features embed-kernel`), the aarch64 machines image
+# (rootfs/Dockerfile, xz-compressed), and manifest.json naming every file by sha256. Each binary is booted with this
+# image on its own host and must pass rootfs/host_probe.py before it can be published, so `tested` in the manifest
+# means exactly that. A run without `publish` stops after uploading the carrier as an artifact for review.
+# The backend pins the hash of manifest.json and checks every file against it; nothing else is trusted.
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
-permissions: {}
-
-env:
-  CARGO_TERM_COLOR: always
+    inputs:
+      publish:
+        description: 'Create the GitHub release (otherwise only upload the carrier artifact)'
+        type: boolean
+        default: false
 
 jobs:
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the aarch64 machines image
+        run: docker buildx build -f rootfs/Dockerfile --output type=local,dest=out rootfs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-std-aarch64
+          path: out/
+          if-no-files-found: error
+
   build:
-    permissions:
-      contents: read
-    env:
-      TARGET: ${{ matrix.target }}
-    name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    needs: image
+    name: build and boot on ${{ matrix.host }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - {host: linux-x86_64, runner: ubuntu-24.04, ext: ''}
+          - {host: linux-arm64, runner: ubuntu-24.04-arm, ext: ''}
+          - {host: macos-arm64, runner: macos-latest, ext: ''}
+          - {host: macos-x86_64, runner: macos-15-intel, ext: ''}
+          - {host: windows-x86_64, runner: windows-latest, ext: '.exe'}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
         with:
-          targets: ${{ matrix.target }}
-      - name: Run unit tests
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: rootfs-std-aarch64
+          path: image
+      - name: Build (the pinned kernel is embedded in the binary)
+        run: cargo build --release --locked --features embed-kernel
+      - name: Install step - compile the kernel for this host once
         shell: bash
-        run: cargo test --release --locked --lib --target "$TARGET"
-      - name: Build release binary
+        run: target/release/unkernel-rs${{ matrix.ext }} fetch --distro none
+      - name: Boot the image with this exact binary
         shell: bash
-        run: cargo build --release --locked --target "$TARGET"
-      - name: Package archive & checksum (Unix)
-        if: runner.os != 'Windows'
+        run: python -I rootfs/host_probe.py target/release/unkernel-rs${{ matrix.ext }} image/rootfs-std-aarch64.erofs
+      - name: Name the file for its host
         shell: bash
         run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          STAGE="unkernel-rs-${TAG}-${TARGET}"
-          mkdir -p "${STAGE}"
-          cp "target/${TARGET}/release/unkernel-rs" "${STAGE}/"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
-          awk -v tag="## [${TAG}]" '
-            index($0, tag) == 1 { found = 1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md | sed -e '/./,$!d' > "${STAGE}/RELEASE_NOTES.md"
-          if [ ! -s "${STAGE}/RELEASE_NOTES.md" ]; then
-            rm -f "${STAGE}/RELEASE_NOTES.md"
-          fi
-          tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
-          else
-            shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
-          fi
-      - name: Package archive & checksum (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $Tag = $env:GITHUB_REF_NAME
-          $Stage = "unkernel-rs-$Tag-$env:TARGET"
-          New-Item -ItemType Directory -Force -Path $Stage | Out-Null
-          Copy-Item "target/$env:TARGET/release/unkernel-rs.exe" "$Stage/"
-          Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE "$Stage/"
-          $Lines = Get-Content CHANGELOG.md
-          $Found = $false
-          $Notes = New-Object System.Collections.Generic.List[string]
-          $Header = "## [$Tag]"
-          foreach ($Line in $Lines) {
-            if (-not $Found) {
-              if ($Line.StartsWith($Header)) { $Found = $true }
-              continue
-            }
-            if ($Line -match '^## \[') { break }
-            $Notes.Add($Line)
-          }
-          $Body = ($Notes -join "`n").Trim()
-          if ($Body.Length -gt 0) {
-            Set-Content -Path "$Stage/RELEASE_NOTES.md" -Value "$Body`n" -Encoding utf8 -NoNewline
-          }
-          $Zip = "$Stage.zip"
-          Compress-Archive -Path $Stage -DestinationPath $Zip -Force
-          $Hash = (Get-FileHash $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$Hash  $Zip" | Out-File -FilePath "$Zip.sha256" -Encoding ascii -NoNewline
-          "`n" | Out-File -FilePath "$Zip.sha256" -Encoding ascii -Append -NoNewline
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          mkdir -p carrier
+          cp target/release/unkernel-rs${{ matrix.ext }} carrier/unkernel-rs-${{ matrix.host }}${{ matrix.ext }}
+      - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
-          path: |
-            unkernel-rs-*.tar.gz
-            unkernel-rs-*.zip
-            unkernel-rs-*.sha256
+          name: bin-${{ matrix.host }}
+          path: carrier/
+          if-no-files-found: error
 
-  publish:
-    permissions:
-      contents: write # Create the tagged GitHub Release and upload its artifacts.
-    name: Publish GitHub Release
+  carrier:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@v4
         with:
-          path: dist
+          pattern: bin-*
+          path: carrier
           merge-multiple: true
-      - name: Extract release notes
-        id: notes
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          awk -v tag="## [${TAG}]" '
-            index($0, tag) == 1 { found = 1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md | sed -e '/./,$!d' > dist/RELEASE_NOTES.md
-          if [ -s dist/RELEASE_NOTES.md ]; then
-            echo "body_path=dist/RELEASE_NOTES.md" >> "$GITHUB_OUTPUT"
-          else
-            rm -f dist/RELEASE_NOTES.md
-            echo "body_path=" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Combine SHA256SUMS.txt
-        shell: bash
-        run: |
-          cd dist
-          sort -k2 ./*.sha256 > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      - uses: actions/download-artifact@v4
         with:
-          body_path: ${{ steps.notes.outputs.body_path }}
-          generate_release_notes: true
-          files: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/SHA256SUMS.txt
+          name: rootfs-std-aarch64
+          path: image
+      - name: Assemble the carrier and its manifest
+        run: |
+          set -e
+          cp image/rootfs-std-aarch64.erofs carrier/
+          xz -9e -T1 -k carrier/rootfs-std-aarch64.erofs
+          # every host in the matrix booted its own binary above, or this job would not run
+          TESTED_HOSTS=linux-x86_64,linux-arm64,macos-arm64,macos-x86_64,windows-x86_64 \
+            python3 rootfs/make-manifest.py carrier > carrier/manifest.json
+          rm carrier/rootfs-std-aarch64.erofs
+          chmod 0644 carrier/*
+          (cd carrier && sha256sum * | grep -v '  SHA256SUMS$' > ../SHA256SUMS && mv ../SHA256SUMS .)
+          ls -l carrier; sha256sum carrier/manifest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machines-carrier
+          path: carrier/
+          if-no-files-found: error
+      - name: Publish the release
+        if: ${{ inputs.publish }}
+        run: |
+          set -e
+          tag="lvx-${GITHUB_SHA::12}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $tag already exists"; exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Machines files $tag" \
+            --notes "Built from $GITHUB_SHA. One unkernel-rs binary per host (pinned kernel built in), the aarch64 machines image, and manifest.json naming every file by sha256 (the backend pins that hash). Every binary booted this image on its own host and passed rootfs/host_probe.py before this release was created. Dev/unattested; the kernel is GPL-2.0, unmodified, from the pinned unkernel release." \
+            carrier/*
