@@ -65,6 +65,9 @@ struct JitSlotEntry {
 
 struct JitInner {
     slots: HashMap<u32, JitSlotEntry>,
+    /// Bumped whenever a slot is (re)requested or freed, so a background compile that finishes late for a slot
+    /// the guest has since freed or reused is dropped instead of installed.
+    generation: HashMap<u32, u64>,
     live_slots: usize,
     stats: JitStats,
 }
@@ -99,8 +102,10 @@ impl JitBudget {
 pub struct SharedJitState {
     enabled: bool,
     budget: Arc<Mutex<JitBudget>>,
-    epoch: AtomicU64,
-    inner: Mutex<JitInner>,
+    epoch: Arc<AtomicU64>,
+    inner: Arc<Mutex<JitInner>>,
+    /// Compile on a worker thread instead of the vCPU thread (see `compile`).
+    background: bool,
 }
 
 /// Per-task (`Store`-local) mirror of `__indirect_function_table` JIT slots.
@@ -120,15 +125,17 @@ impl SharedJitState {
         Self {
             enabled,
             budget,
-            epoch: AtomicU64::new(0),
-            inner: Mutex::new(JitInner {
+            epoch: Arc::new(AtomicU64::new(0)),
+            background: std::env::var_os("UNKERNEL_JIT_SYNC").is_none(),
+            inner: Arc::new(Mutex::new(JitInner {
                 slots: HashMap::new(),
+                generation: HashMap::new(),
                 live_slots: 0,
                 stats: JitStats {
                     enabled,
                     ..Default::default()
                 },
-            }),
+            })),
         }
     }
 
@@ -255,6 +262,27 @@ impl SharedJitState {
             self.sync_task(&mut store, engine, memory, task_jit)?;
 
             validate_jit_wasm(wasm_bytes)?;
+            if self.background {
+                // The guest keeps interpreting this block (the slot still holds its harmless stub) until the
+                // worker has compiled it; tasks then pick the module up through the epoch sync.
+                let generation = {
+                    let mut inner = self.inner.lock().unwrap();
+                    let g = inner.generation.entry(slot).or_insert(0);
+                    *g += 1;
+                    *g
+                };
+                submit(Job {
+                    engine: engine.clone(),
+                    bytes: wasm_bytes.to_vec(),
+                    slot,
+                    generation,
+                    started: t0,
+                    budget: Arc::clone(&self.budget),
+                    inner: Arc::clone(&self.inner),
+                    epoch: Arc::clone(&self.epoch),
+                });
+                return Ok(());
+            }
             let module = Module::new(engine, wasm_bytes)?;
             {
                 let mut budget = self.budget.lock().unwrap();
@@ -350,19 +378,124 @@ impl SharedJitState {
             let _ = table.set(&mut store, slot as u64, orig);
         }
         let mut inner = self.inner.lock().unwrap();
+        if let Some(g) = inner.generation.get_mut(&slot) {
+            *g += 1;
+        }
         if let Some(entry) = inner.slots.get_mut(&slot)
             && entry.module.is_some()
         {
-            let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
+            let prev_ep = self.epoch.load(Ordering::Relaxed);
+            let next_ep = prev_ep + 1;
             entry.module = None;
             entry.epoch = next_ep;
             inner.live_slots = inner.live_slots.saturating_sub(1);
             inner.stats.freed += 1;
             inner.stats.live = inner.live_slots as u64;
             self.epoch.store(next_ep, Ordering::Release);
-            task_jit.synced_epoch = next_ep;
+            // Only skip ahead when nothing newer (a background publish) is waiting for this task.
+            if task_jit.synced_epoch == prev_ep {
+                task_jit.synced_epoch = next_ep;
+            }
         }
     }
+}
+
+/// One guest-emitted module waiting for (or being run through) Cranelift on a worker thread.
+struct Job {
+    engine: Engine,
+    bytes: Vec<u8>,
+    slot: u32,
+    generation: u64,
+    started: Instant,
+    budget: Arc<Mutex<JitBudget>>,
+    inner: Arc<Mutex<JitInner>>,
+    epoch: Arc<AtomicU64>,
+}
+
+fn submit(job: Job) {
+    use std::sync::mpsc;
+    static QUEUE: std::sync::OnceLock<Mutex<mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4));
+        for i in 0..workers {
+            let rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("jit-compile-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = match rx.lock().unwrap().recv() {
+                            Ok(job) => job,
+                            Err(_) => return,
+                        };
+                        run_job(job);
+                    }
+                });
+        }
+        Mutex::new(tx)
+    });
+    let _ = queue.lock().unwrap().send(job);
+}
+
+fn run_job(job: Job) {
+    let stale = |inner: &JitInner| inner.generation.get(&job.slot) != Some(&job.generation);
+    // Skip the compile if the guest already freed or replaced the slot while the job waited.
+    if stale(&job.inner.lock().unwrap()) {
+        return;
+    }
+    let module = match Module::new(&job.engine, &job.bytes) {
+        Ok(module) => module,
+        Err(_) => {
+            job.inner.lock().unwrap().stats.failed += 1;
+            return;
+        }
+    };
+    {
+        let mut budget = job.budget.lock().unwrap();
+        let image = module.image_range();
+        let bytes = (image.end as usize).saturating_sub(image.start as usize);
+        if bytes > (128 << 20) - budget.native_bytes {
+            drop(budget);
+            job.inner.lock().unwrap().stats.failed += 1;
+            return;
+        }
+        budget.native_bytes += bytes;
+    }
+    let ms = job.started.elapsed().as_secs_f64() * 1000.0;
+    let mut inner = job.inner.lock().unwrap();
+    if stale(&inner) {
+        return;
+    }
+    let next_ep = job.epoch.load(Ordering::Relaxed) + 1;
+    if inner
+        .slots
+        .get(&job.slot)
+        .is_some_and(|e| e.module.is_some())
+    {
+        inner.stats.freed += 1;
+    } else {
+        inner.live_slots += 1;
+    }
+    inner.slots.insert(
+        job.slot,
+        JitSlotEntry {
+            epoch: next_ep,
+            module: Some(module),
+        },
+    );
+    inner.stats.compiled += 1;
+    inner.stats.bytes += job.bytes.len() as u64;
+    inner.stats.compile_ms += ms;
+    if ms > inner.stats.max_compile_ms {
+        inner.stats.max_compile_ms = ms;
+    }
+    inner.stats.live = inner.live_slots as u64;
+    if inner.stats.live > inner.stats.max_live {
+        inner.stats.max_live = inner.stats.live;
+    }
+    job.epoch.store(next_ep, Ordering::Release);
 }
 
 fn validate_jit_wasm(wasm_bytes: &[u8]) -> Result<()> {

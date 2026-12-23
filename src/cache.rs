@@ -449,10 +449,14 @@ fn resolve_bundle(
     let ver_dir = cache_root.join(format!("v{version}"));
     let cached = ver_dir.join("unkernel.wasm");
     let expected_sha = bundle_pin(version)?;
-    if fs::metadata(&cached).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUNDLE_BYTES)
-        && sha256_file(&cached).is_ok_and(|sha| sha == expected_sha)
-    {
-        return Ok((cached, Some(expected_sha)));
+    if fs::metadata(&cached).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUNDLE_BYTES) {
+        if native::verified_at_install(&cached, &expected_sha) {
+            return Ok((cached, Some(expected_sha)));
+        }
+        if sha256_file(&cached).is_ok_and(|sha| sha == expected_sha) {
+            native::record_install_verified(&cached, &expected_sha);
+            return Ok((cached, Some(expected_sha)));
+        }
     }
 
     if offline {
@@ -465,6 +469,7 @@ fn resolve_bundle(
     let base_override = artifact_base_url()?;
     let urls = bundle_urls(version, base_override.as_deref());
     download_to_file(&urls, &cached, &expected_sha, None)?;
+    native::record_install_verified(&cached, &expected_sha);
     Ok((cached, Some(expected_sha)))
 }
 
@@ -781,6 +786,7 @@ pub fn prepare_artifacts_for_cpus(
     }
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
+    native::make_private_dir(&ver_dir);
 
     let (bundle_path, expected_sha) =
         resolve_bundle(bundle_override, cache_root, version, offline)?;
@@ -800,7 +806,11 @@ pub fn prepare_artifacts_for_cpus(
     if bundle_bytes.len() as u64 > MAX_BUNDLE_BYTES {
         bail!("kernel bundle exceeds size limit");
     }
-    let bundle_sha = sha256_hex(&bundle_bytes);
+    // A pinned bundle that was verified at install time and has not changed since is not hashed again.
+    let bundle_sha = match &expected_sha {
+        Some(pin) if native::verified_at_install(&bundle_path, pin) => pin.clone(),
+        _ => sha256_hex(&bundle_bytes),
+    };
     if expected_sha.as_ref().is_some_and(|pin| pin != &bundle_sha) {
         bail!("kernel bundle checksum mismatch");
     }
