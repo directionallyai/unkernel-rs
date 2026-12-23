@@ -138,7 +138,23 @@ if not failures:
         if made.returncode != 0:
             print(f"      RAM checkpoint: not made on this host ({(made.stderr or made.stdout).strip()[-200:]})", flush=True)
         else:
-            print(f"      RAM checkpoint: made in {time.time() - t:.1f} s ({os.path.getsize(checkpoint) >> 20} MiB apparent)", flush=True)
+            def allocated(path):
+                """Bytes the file really occupies (a checkpoint is sparse), where the host can tell."""
+                try:
+                    if os.name == "posix":
+                        return os.stat(path).st_blocks * 512
+                    import ctypes
+                    from ctypes import wintypes
+                    high = wintypes.DWORD(0)
+                    fn = ctypes.windll.kernel32.GetCompressedFileSizeW
+                    fn.restype = wintypes.DWORD
+                    low = fn(wintypes.LPCWSTR(path), ctypes.byref(high))
+                    return (high.value << 32) | low
+                except Exception:
+                    return None
+            real = allocated(checkpoint)
+            print(f"      RAM checkpoint: made in {time.time() - t:.1f} s ({os.path.getsize(checkpoint) >> 20} MiB apparent, "
+                  f"{'unknown' if real is None else str(real >> 20) + ' MiB'} allocated on disk)", flush=True)
             for label, extra in (("boot", []), ("restore", ["--ram-snapshot", checkpoint])):
                 xs, seen, note = [], "", ""
                 for _ in range(3):
