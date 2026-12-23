@@ -17,8 +17,10 @@
 use std::fs::File;
 use std::sync::Arc;
 
-/// A region of a checkpoint file to map as guest RAM.
+/// A region of a checkpoint file to map as guest RAM. Only unix maps it; elsewhere the pages are read instead, so the
+/// fields are never used there.
 #[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct MappedImage {
     pub file: Arc<File>,
     pub offset: u64,
