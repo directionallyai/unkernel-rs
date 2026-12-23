@@ -23,6 +23,7 @@ RUN set -e; cd /rt; \
     mkdir -p usr/lib; echo lvx > usr/lib/kw-distro; echo "lvx-alpine-3.22-aarch64-${SOURCE_DATE_EPOCH}" > usr/lib/kw-image; \
     printf '%s\n' '::sysinit:/usr/lib/kw/rc' '::sysinit:/usr/lib/kw/net' 'hvc0::respawn:/usr/bin/kwbox tty login' \
       '::respawn:/usr/bin/kwbox tty serve' '::ctrlaltdel:/sbin/reboot' '::shutdown:/usr/lib/kw/shutdown' > etc/inittab; \
+    printf '[user]\n\tname = agent\n\temail = agent@lvx.invalid\n[safe]\n\tdirectory = *\n[init]\n\tdefaultBranch = main\n' > root/.gitconfig; \
     rm -rf var/log/apk.log var/cache/apk/*; \
     find /rt -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +; \
     mkdir -p /out; \

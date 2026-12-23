@@ -45,6 +45,10 @@ pub struct ExecOptions {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub max_buffer_bytes: Option<usize>,
+    /// Keep the first `max_buffer_bytes` of each stream and drop the rest (reported in `ExecResult`) instead of
+    /// failing the whole call when output exceeds the limit.
+    #[serde(default)]
+    pub truncate_output: bool,
 }
 
 impl ExecOptions {
@@ -61,6 +65,7 @@ impl ExecOptions {
             stdin: None,
             timeout_ms: Some(30_000),
             max_buffer_bytes: Some(64 << 20),
+            truncate_output: false,
         }
     }
 
@@ -77,6 +82,10 @@ pub struct ExecResult {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub pid: u32,
+    #[serde(default)]
+    pub stdout_truncated: bool,
+    #[serde(default)]
+    pub stderr_truncated: bool,
 }
 
 impl ExecResult {
@@ -395,6 +404,7 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
+    let (mut stdout_truncated, mut stderr_truncated) = (false, false);
     let mut exit_code = None;
     let mut signal = None;
     let mut loop_err: Option<wasmtime::Error> = None;
@@ -402,6 +412,16 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
     loop {
         match read_frame(&stream, Some(deadline)) {
             Ok((ftype, flags, payload)) => match ftype {
+                FRAME_DATA if opts.truncate_output => {
+                    let room = max_buf.saturating_sub(stdout.len()).min(payload.len());
+                    stdout.extend_from_slice(&payload[..room]);
+                    stdout_truncated |= room < payload.len();
+                }
+                FRAME_STDERR if opts.truncate_output => {
+                    let room = max_buf.saturating_sub(stderr.len()).min(payload.len());
+                    stderr.extend_from_slice(&payload[..room]);
+                    stderr_truncated |= room < payload.len();
+                }
                 FRAME_DATA => {
                     if stdout.len() + payload.len() > max_buf {
                         abort_exec(&stream);
@@ -482,6 +502,8 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
         exit_code,
         signal,
         pid,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 

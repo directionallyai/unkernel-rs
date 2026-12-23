@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -18,7 +19,8 @@ use unkernel_rs::{
 };
 use wasmtime::{Result, bail};
 
-const MAX_STDIN_LINE_BYTES: usize = 16 * 1024 * 1024;
+// A request line carries stdin; a local parent restoring a large /work sends it as base64 in one line.
+const MAX_STDIN_LINE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_SERVE_WORKERS: usize = 32;
 const MAX_SERVE_SNAPSHOTS: usize = 64;
 const MAX_AUDIT_PKG_EVENTS: usize = 10_000;
@@ -600,17 +602,34 @@ struct ServeRequest {
     env: BTreeMap<String, String>,
     #[serde(default)]
     input: Option<String>,
+    /// stdin as standard base64 (binary-safe; wins over `input`).
+    #[serde(default)]
+    input_b64: Option<String>,
+    /// Reply with `stdout_b64`/`stderr_b64` (standard base64 of the raw bytes) instead of lossy UTF-8 text.
+    #[serde(default)]
+    binary: bool,
+    /// Keep the first N bytes of each output stream and drop the rest (flagged `*_truncated`) instead of failing.
+    #[serde(default)]
+    max_output_bytes: Option<usize>,
     #[serde(default)]
     timeout_ms: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 struct ServeResponse {
     id: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stdout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stderr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stdout_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stderr_b64: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stdout_truncated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stderr_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1114,6 +1133,7 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                         "request line exceeds {} MiB limit",
                         MAX_STDIN_LINE_BYTES / (1024 * 1024)
                     )),
+                    ..Default::default()
                 };
                 write_json_line(&out, &resp)?;
                 continue;
@@ -1136,6 +1156,7 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                     exit_code: None,
                     signal: None,
                     error: Some(format!("invalid JSON: {e}")),
+                    ..Default::default()
                 };
                 write_json_line(&out, &resp)?;
                 continue;
@@ -1355,14 +1376,36 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                     "request must include 'cmd', 'program', 'procs', 'diff', 'discard', 'commit', 'snapshot', 'restore', 'approve', 'pause', 'resume', 'pending', or 'shutdown'"
                         .into(),
                 ),
-            };
+..Default::default()
+};
             write_json_line(&out, &resp)?;
             continue;
         };
         opts.cwd = req.cwd;
         opts.user = req.user;
         opts.env = req.env;
-        opts.stdin = req.input.map(|s| s.into_bytes());
+        opts.stdin = match req.input_b64 {
+            Some(b64) => match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    write_json_line(
+                        &out,
+                        &ServeResponse {
+                            id: req.id,
+                            error: Some(format!("input_b64 is not valid base64: {e}")),
+                            ..Default::default()
+                        },
+                    )?;
+                    continue;
+                }
+            },
+            None => req.input.map(|s| s.into_bytes()),
+        };
+        if let Some(limit) = req.max_output_bytes {
+            opts.max_buffer_bytes = Some(limit);
+            opts.truncate_output = true;
+        }
+        let binary = req.binary;
         opts.timeout_ms = req.timeout_ms.or(Some(30_000));
 
         workers.retain(|h| !h.is_finished());
@@ -1376,6 +1419,7 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                 error: Some(format!(
                     "too many concurrent exec requests (limit {MAX_SERVE_WORKERS})"
                 )),
+                ..Default::default()
             };
             write_json_line(&out, &resp)?;
             continue;
@@ -1388,13 +1432,28 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
             .name("serve-exec".into())
             .spawn(move || {
                 let resp = match vm_w.exec(&opts) {
+                    Ok(r) if binary => {
+                        let b64 = &base64::engine::general_purpose::STANDARD;
+                        ServeResponse {
+                            id: req_id,
+                            stdout_b64: Some(b64.encode(&r.stdout)),
+                            stderr_b64: Some(b64.encode(&r.stderr)),
+                            stdout_truncated: r.stdout_truncated,
+                            stderr_truncated: r.stderr_truncated,
+                            exit_code: r.exit_code,
+                            signal: r.signal,
+                            ..Default::default()
+                        }
+                    }
                     Ok(r) => ServeResponse {
                         id: req_id,
                         stdout: Some(r.stdout_lossy()),
                         stderr: Some(r.stderr_lossy()),
+                        stdout_truncated: r.stdout_truncated,
+                        stderr_truncated: r.stderr_truncated,
                         exit_code: r.exit_code,
                         signal: r.signal,
-                        error: None,
+                        ..Default::default()
                     },
                     Err(e) => ServeResponse {
                         id: req_id,
@@ -1403,6 +1462,7 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                         exit_code: None,
                         signal: None,
                         error: Some(format!("{e:#}")),
+                        ..Default::default()
                     },
                 };
                 let _ = write_json_line(&out_w, &resp);

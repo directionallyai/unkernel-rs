@@ -76,6 +76,15 @@ if not failures:
     check("userland is Alpine 3.22", r.get("stdout", "").startswith("3.22"), r)
     r = call({"cmd": "cat > /tmp/f; wc -c < /tmp/f", "input": "x" * 100000})
     check("100 KB of stdin arrives", r.get("stdout", "").strip() == "100000", r)
+    import base64, hashlib, os as _os
+    blob = _os.urandom(2_000_000)
+    r = call({"program": "sh", "args": ["-c", "cat > /tmp/b; sha256sum < /tmp/b; cat /tmp/b"],
+              "input_b64": base64.b64encode(blob).decode(), "binary": True, "max_output_bytes": 10_000_000})
+    got = base64.b64decode(r.get("stdout_b64", ""))
+    check("binary-safe stdin and stdout (base64)", got.startswith(hashlib.sha256(blob).hexdigest().encode()) and got.endswith(blob), {k: str(v)[:80] for k, v in r.items()})
+    r = call({"cmd": "yes | head -c 5000000", "binary": True, "max_output_bytes": 1000})
+    check("output past max_output_bytes is cut, not an error",
+          r.get("stdout_truncated") is True and len(base64.b64decode(r.get("stdout_b64", ""))) == 1000 and r.get("exit_code") == 0, {k: str(v)[:80] for k, v in r.items()})
     r = call({"cmd": "exit 7"})
     check("exit status passes through", r.get("exit_code") == 7, r)
     r = call({"cmd": "head -c 3000000 /dev/zero | tr '\\0' y | wc -c"})
