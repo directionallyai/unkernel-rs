@@ -88,6 +88,26 @@ if not failures:
     check("timeout is reported", "timed out" in str(r.get("error", "")), r)
     r = call({"cmd": "kill -0 $(cat /tmp/pid) 2>/dev/null; echo rc=$?"})
     check("the timed-out command's child is gone", "rc=1" in r.get("stdout", ""), r)
+# Informational timings (never fail the probe): per-command latency in the booted guest, then a fresh
+# `bench` process to show whether the compiled kernel is reused and what a warm start costs.
+if not failures:
+    import statistics
+
+    for label, req in (("/bin/true", {"program": "/bin/true"}),
+                       ("python3 -c pass", {"program": "python3", "args": ["-c", "pass"]})):
+        xs = []
+        for _ in range(5):
+            t = time.time()
+            call(req)
+            xs.append((time.time() - t) * 1000)
+        print(f"      {label}: median {statistics.median(xs):.0f} ms", flush=True)
+    try:
+        out = subprocess.run([binary, "bench", "--distro-file", image], capture_output=True, text=True, timeout=300).stdout
+        for line in out.splitlines():
+            if "Module load" in line or "Boot ->" in line:
+                print("      " + line.strip(), flush=True)
+    except Exception as e:
+        print(f"      bench skipped: {e}", flush=True)
 try:
     proc.stdin.write(json.dumps({"shutdown": True}) + "\n")
     proc.stdin.flush()
