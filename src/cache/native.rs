@@ -179,10 +179,59 @@ pub(super) fn record_install_verified(path: &Path, what: &str) {
 
 pub(super) fn key_for(path: &Path) -> Option<hmac::Key> {
     static USER_KEY: OnceLock<Option<hmac::Key>> = OnceLock::new();
-    let key = USER_KEY.get_or_init(|| user_key().ok()).as_ref()?;
+    // The key lives in the user's home. Where that cannot hold one (group-writable, read-only or missing home, as in
+    // some containers) fall back to a key inside the cache directory, but only if that directory is private to us:
+    // without any key the compiled kernel would never be cached and every start would compile it again.
+    let fallback;
+    let key = match USER_KEY.get_or_init(|| user_key().ok()).as_ref() {
+        Some(key) => key,
+        None => {
+            fallback = dir_key(path.parent()?)?;
+            &fallback
+        }
+    };
     // The basename encodes the Wasm digest, runtime ABI, architecture and flags.
     let derived = hmac::sign(key, path.file_name()?.as_encoded_bytes());
     Some(hmac::Key::new(hmac::HMAC_SHA256, derived.as_ref()))
+}
+
+/// A signing key kept in `dir` (the kernel cache directory), for hosts whose home directory cannot hold one. Only
+/// used when `dir` and the key file belong to this user and nobody else can write them.
+#[cfg(unix)]
+fn dir_key(dir: &Path) -> Option<hmac::Key> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let uid = unsafe { libc::geteuid() }; // geteuid has no preconditions.
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    let path = dir.join(".native-cache-key");
+    if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        let mut secret = [0; 32];
+        SystemRandom::new().fill(&mut secret).ok()?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
+        tmp.write_all(&secret).ok()?;
+        // Racing writers publish without replacement; everyone then reads the winner.
+        let _ = tmp.persist_noclobber(&path);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || meta.len() != 32 {
+        return None;
+    }
+    let mut secret = [0; 32];
+    file.read_exact(&mut secret).ok()?;
+    Some(hmac::Key::new(hmac::HMAC_SHA256, &secret))
+}
+
+#[cfg(not(unix))]
+fn dir_key(_dir: &Path) -> Option<hmac::Key> {
+    None
 }
 
 pub(super) fn load(engine: &Engine, path: &Path, key: &hmac::Key) -> Option<Module> {
@@ -224,6 +273,30 @@ pub(super) fn store(path: &Path, key: &hmac::Key, bytes: &[u8]) -> io::Result<()
     file.persist(path)?;
     record_install_verified(path, "hmac");
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod dir_key_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_private_directory_holds_a_stable_key_and_a_shared_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let a = dir_key(dir.path()).expect("key in a private directory");
+        let b = dir_key(dir.path()).expect("same key again");
+        let tag = |k: &hmac::Key| hmac::sign(k, b"x").as_ref().to_vec();
+        assert_eq!(tag(&a), tag(&b));
+        // Group-writable directory: no key, so nothing is signed or trusted there.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(dir_key(dir.path()).is_none());
+        // A key file anyone else can read is refused.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.path().join(".native-cache-key");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(dir_key(dir.path()).is_none());
+    }
 }
 
 #[cfg(all(test, unix))]
