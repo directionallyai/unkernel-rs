@@ -17,9 +17,16 @@
 //! the store, the generation and the caller's `aad`, so a wrapped key does not unwrap for another object, store
 //! or generation.
 //!
+//! * `POST /v1/stores/<store>/names/encrypt` `{"items": [{"aad": b64, "pt": b64}]}` → `{"items": [b64]}` and
+//!   `POST .../names/decrypt` `{"items": [{"aad": b64, "ct": b64}]}` → `{"items": [b64 | null]}` (null = does not
+//!   authenticate). Deterministic AES-256-SIV, so the same name always encrypts the same way and a bucket can be
+//!   listed and looked up by name. At most 256 items per call. The name key comes from the store's *lowest*
+//!   generation and does not change when newer generations are added, so rotating bodies never moves objects.
+//!
 //! Only the stores the host configured are served. Nothing in a request or response (tokens, keys, wrapped keys)
 //! goes to the audit log; the service keeps its own in-memory record of operations without payloads.
 
+use aes_siv::{KeyInit as _, aead::generic_array::GenericArray, siv::Aes256Siv};
 use base64::Engine as _;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::hkdf;
@@ -32,6 +39,7 @@ const TOKEN_TTL: Duration = Duration::from_secs(3600);
 const MAX_TOKENS: usize = 64;
 const MAX_AUDIT: usize = 4096;
 const DEK_LEN: usize = 32;
+const MAX_NAME_BATCH: usize = 256;
 const WRAPPED_LEN: usize = 4 + NONCE_LEN + DEK_LEN + 16;
 
 /// The master keys of one store: one 32-byte key per generation; the highest wraps new data keys.
@@ -192,6 +200,14 @@ fn wrap_key(master: &[u8; 32], store: &str) -> LessSafeKey {
 }
 
 /// Equal-length byte comparison that does not stop at the first difference.
+/// HKDF output length of 64 bytes (the AES-256-SIV key size).
+struct Len64;
+impl hkdf::KeyType for Len64 {
+    fn len(&self) -> usize {
+        64
+    }
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
@@ -299,7 +315,7 @@ impl KeyService {
             return err(404, "unknown path");
         };
         // store ids may contain '/', so the action is a known last segment, not the first split
-        let (store, action) = ["/wrap", "/unwrap"]
+        let (store, action) = ["/wrap", "/unwrap", "/names/encrypt", "/names/decrypt"]
             .iter()
             .find_map(|a| rest.strip_suffix(a).map(|st| (st, &a[1..])))
             .unwrap_or((rest, ""));
@@ -318,7 +334,11 @@ impl KeyService {
             ),
             ("POST", "wrap") => self.wrap(keys, store, req.body),
             ("POST", "unwrap") => self.unwrap(keys, store, req.body),
-            (_, "" | "wrap" | "unwrap") => ("bad-method", None, err(405, "wrong method")),
+            ("POST", "names/encrypt") => self.names(keys, store, req.body, true),
+            ("POST", "names/decrypt") => self.names(keys, store, req.body, false),
+            (_, "" | "wrap" | "unwrap" | "names/encrypt" | "names/decrypt") => {
+                ("bad-method", None, err(405, "wrong method"))
+            }
             _ => ("unknown-action", None, err(404, "unknown path")),
         };
         self.note(op, store, generation, status);
@@ -363,6 +383,61 @@ impl KeyService {
                 json!({ "generation": generation, "wrapped": base64::engine::general_purpose::STANDARD.encode(out) }),
             ),
         )
+    }
+
+    fn names(&self, keys: &StoreKeys, store: &str, body: &[u8], encrypt: bool) -> Outcome {
+        let op = if encrypt {
+            "names-encrypt"
+        } else {
+            "names-decrypt"
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(body) else {
+            return (op, None, err(400, "body is not JSON"));
+        };
+        let Some(items) = v["items"].as_array().filter(|i| i.len() <= MAX_NAME_BATCH) else {
+            return (op, None, err(400, "items must be an array of at most 256"));
+        };
+        let Some(lowest) = keys.generations.values().next() else {
+            return (op, None, err(400, "no key"));
+        };
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"unkernel-keysvc-v1");
+        let info = [b"names|".as_slice(), store.as_bytes()];
+        let mut key = [0u8; 64];
+        if salt
+            .extract(lowest)
+            .expand(&info, Len64)
+            .and_then(|o| o.fill(&mut key))
+            .is_err()
+        {
+            return (op, None, err(400, "key derivation failed"));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(aad) = b64(&item["aad"]) else {
+                return (op, None, err(400, "aad must be base64"));
+            };
+            let mut siv = Aes256Siv::new(GenericArray::from_slice(&key));
+            if encrypt {
+                let Some(pt) = b64(&item["pt"]) else {
+                    return (op, None, err(400, "pt must be base64"));
+                };
+                let Ok(ct) = siv.encrypt([aad.as_slice()], &pt) else {
+                    return (op, None, err(400, "sealing failed"));
+                };
+                out.push(Value::String(
+                    base64::engine::general_purpose::STANDARD.encode(ct),
+                ));
+            } else {
+                let Some(ct) = b64(&item["ct"]) else {
+                    return (op, None, err(400, "ct must be base64"));
+                };
+                out.push(match siv.decrypt([aad.as_slice()], &ct) {
+                    Ok(pt) => Value::String(base64::engine::general_purpose::STANDARD.encode(pt)),
+                    Err(_) => Value::Null,
+                });
+            }
+        }
+        (op, None, (200, json!({ "items": out })))
     }
 
     fn unwrap(&self, keys: &StoreKeys, store: &str, body: &[u8]) -> Outcome {
@@ -619,6 +694,102 @@ mod tests {
         assert_eq!(ops, [("token", 200), ("wrap", 200), ("unwrap", 403)]);
         let dump = format!("{log:?}");
         assert!(!dump.contains(&t) && !dump.contains(w["wrapped"].as_str().unwrap()));
+    }
+
+    fn names(s: &KeyService, t: &str, store: &str, dir: &str, items: Value) -> (u16, Value) {
+        call(
+            s,
+            "POST",
+            &format!("/v1/stores/{store}/names/{dir}"),
+            Some(t),
+            &json!({ "items": items }).to_string(),
+        )
+    }
+
+    #[test]
+    fn names_are_deterministic_reversible_and_bound_to_their_parent() {
+        let s = svc();
+        let t = token(&s);
+        let items =
+            json!([{"aad": e(b""), "pt": e(b"repos")}, {"aad": e(b"repos/"), "pt": e(b"acme")}]);
+        let (st, a) = names(&s, &t, "acme/app", "encrypt", items.clone());
+        assert_eq!(st, 200);
+        assert_eq!(
+            a,
+            names(&s, &t, "acme/app", "encrypt", items).1,
+            "same input, same ciphertext"
+        );
+        let (c0, c1) = (
+            a["items"][0].as_str().unwrap(),
+            a["items"][1].as_str().unwrap(),
+        );
+        assert_ne!(c0, c1);
+        let (st, d) = names(
+            &s,
+            &t,
+            "acme/app",
+            "decrypt",
+            json!([{"aad": e(b""), "ct": c0}, {"aad": e(b"repos/"), "ct": c1}]),
+        );
+        assert_eq!(
+            (st, d["items"].clone()),
+            (200, json!([e(b"repos"), e(b"acme")]))
+        );
+        // under another parent, or from another store, or damaged: null, not an error and not a guess
+        let (_, d) = names(
+            &s,
+            &t,
+            "acme/app",
+            "decrypt",
+            json!([{"aad": e(b"other/"), "ct": c1}, {"aad": e(b"repos/"), "ct": e(b"junk-junk-junk-junk")}]),
+        );
+        assert_eq!(d["items"], json!([null, null]));
+        let (_, d) = names(
+            &s,
+            &t,
+            "other",
+            "decrypt",
+            json!([{"aad": e(b"repos/"), "ct": c1}]),
+        );
+        assert_eq!(d["items"], json!([null]));
+    }
+
+    #[test]
+    fn names_survive_a_new_key_generation_and_bad_batches_are_refused() {
+        let old = StoreKeys::parse(&format!("1:{}", "11".repeat(32))).unwrap();
+        let new =
+            StoreKeys::parse(&format!("1:{},2:{}", "11".repeat(32), "22".repeat(32))).unwrap();
+        let (s1, s2) = (
+            KeyService::new(HashMap::from([("x".to_string(), old)])),
+            KeyService::new(HashMap::from([("x".to_string(), new)])),
+        );
+        let item = json!([{"aad": e(b""), "pt": e(b"repos")}]);
+        let (t1, t2) = (token(&s1), token(&s2));
+        assert_eq!(
+            names(&s1, &t1, "x", "encrypt", item.clone()).1,
+            names(&s2, &t2, "x", "encrypt", item).1
+        );
+        let many: Vec<_> = (0..=MAX_NAME_BATCH)
+            .map(|_| json!({"aad": e(b""), "pt": e(b"a")}))
+            .collect();
+        assert_eq!(names(&s2, &t2, "x", "encrypt", json!(many)).0, 400);
+        assert_eq!(names(&s2, &t2, "x", "encrypt", json!("nope")).0, 400);
+        assert_eq!(
+            names(
+                &s2,
+                &t2,
+                "x",
+                "encrypt",
+                json!([{"aad": "!!", "pt": e(b"a")}])
+            )
+            .0,
+            400
+        );
+        assert_eq!(names(&s2, &t2, "nope", "encrypt", json!([])).0, 404);
+        assert_eq!(
+            call(&s2, "GET", "/v1/stores/x/names/encrypt", Some(&t2), "").0,
+            405
+        );
     }
 
     #[test]
