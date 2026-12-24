@@ -99,16 +99,24 @@ fn encode_hex(b: &[u8]) -> String {
 /// One operation the service handled, with no key material or payload in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyAudit {
+    /// Unix time in milliseconds.
+    pub ts_ms: u64,
     pub op: &'static str,
     pub store: String,
     pub generation: Option<u32>,
     pub status: u16,
 }
 
+type AuditSink = Box<dyn Fn(&KeyAudit) + Send + Sync>;
+
 pub struct KeyService {
     stores: HashMap<String, StoreKeys>,
     tokens: Mutex<Vec<([u8; 32], Instant)>>,
     audit: Mutex<Vec<KeyAudit>>,
+    /// Requests per minute this service answers at most (all kinds); `None` is unlimited.
+    rate: Option<u32>,
+    window: Mutex<std::collections::VecDeque<Instant>>,
+    sink: Option<AuditSink>,
 }
 
 type Outcome = (&'static str, Option<u32>, (u16, Value));
@@ -164,6 +172,7 @@ fn respond(status: u16, body: &Value) -> Vec<u8> {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         _ => "Error",
     };
     let body = body.to_string();
@@ -223,13 +232,13 @@ fn gcm_aad(store: &str, generation: u32, aad: &[u8]) -> Vec<u8> {
 
 /// Build the service from an environment variable holding a JSON object `{"<store id>": "1:<64 hex>,2:<64 hex>"}`
 /// (the format of [`StoreKeys::parse`]). The value stays in this process; it is never passed to the guest.
-pub fn key_service_from_env(var: &str) -> Result<std::sync::Arc<KeyService>, String> {
+pub fn key_service_from_env(var: &str) -> Result<KeyService, String> {
     let text = std::env::var(var).map_err(|_| format!("{var} is not set"))?;
     key_service_from_json(&text).map_err(|e| format!("{var}: {e}"))
 }
 
 /// [`key_service_from_env`] on the text itself.
-pub fn key_service_from_json(text: &str) -> Result<std::sync::Arc<KeyService>, String> {
+pub fn key_service_from_json(text: &str) -> Result<KeyService, String> {
     let map: HashMap<String, String> = serde_json::from_str(text)
         .map_err(|e| format!("not a JSON object of store id to key list: {e}"))?;
     if map.is_empty() {
@@ -243,7 +252,7 @@ pub fn key_service_from_json(text: &str) -> Result<std::sync::Arc<KeyService>, S
         let keys = StoreKeys::parse(&spec).map_err(|e| format!("store {id:?}: {e}"))?;
         stores.insert(id, keys);
     }
-    Ok(std::sync::Arc::new(KeyService::new(stores)))
+    Ok(KeyService::new(stores))
 }
 
 impl KeyService {
@@ -253,7 +262,46 @@ impl KeyService {
             stores,
             tokens: Mutex::new(Vec::new()),
             audit: Mutex::new(Vec::new()),
+            rate: None,
+            window: Mutex::new(std::collections::VecDeque::new()),
+            sink: None,
         }
+    }
+
+    /// Answer at most `per_minute` requests a minute (more get `429`). A guest that loops on the service, or a program
+    /// walking a whole bucket's names, is slowed down instead of being served without bound.
+    #[must_use]
+    pub fn with_rate_limit(mut self, per_minute: u32) -> Self {
+        self.rate = Some(per_minute.max(1));
+        self
+    }
+
+    /// Call `sink` for every operation as it happens (e.g. to append to a log file). Records carry no key material.
+    #[must_use]
+    pub fn with_audit_sink(mut self, sink: impl Fn(&KeyAudit) + Send + Sync + 'static) -> Self {
+        self.sink = Some(Box::new(sink));
+        self
+    }
+
+    fn within_rate(&self) -> bool {
+        let Some(limit) = self.rate else {
+            return true;
+        };
+        let Ok(mut w) = self.window.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        while w
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+        {
+            w.pop_front();
+        }
+        if w.len() >= limit as usize {
+            return false;
+        }
+        w.push_back(now);
+        true
     }
 
     /// Operations handled so far (no payloads), oldest first, capped.
@@ -263,16 +311,23 @@ impl KeyService {
     }
 
     fn note(&self, op: &'static str, store: &str, generation: Option<u32>, status: u16) {
+        let entry = KeyAudit {
+            ts_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0)),
+            op,
+            store: store.to_string(),
+            generation,
+            status,
+        };
+        if let Some(sink) = &self.sink {
+            sink(&entry);
+        }
         if let Ok(mut a) = self.audit.lock() {
             if a.len() >= MAX_AUDIT {
                 a.remove(0);
             }
-            a.push(KeyAudit {
-                op,
-                store: store.to_string(),
-                generation,
-                status,
-            });
+            a.push(entry);
         }
     }
 
@@ -311,6 +366,10 @@ impl KeyService {
     }
 
     fn route(&self, raw: &[u8]) -> (u16, Value) {
+        if !self.within_rate() {
+            self.note("rate-limited", "", None, 429);
+            return err(429, "too many requests");
+        }
         let Some(req) = parse(raw) else {
             return err(400, "malformed request");
         };
@@ -896,6 +955,62 @@ mod interop {
             e(&[9u8; 32]),
             "a key wrapped by walgit's LocalKeys must open here"
         );
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn svc() -> KeyService {
+        KeyService::new(HashMap::from([(
+            "s".to_string(),
+            StoreKeys::parse(&format!("1:{}", "11".repeat(32))).unwrap(),
+        )]))
+    }
+
+    fn token_request() -> &'static [u8] {
+        b"PUT /v1/token HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
+    }
+
+    #[test]
+    fn a_rate_limit_answers_429_after_the_limit_and_says_so_in_the_audit_log() {
+        let s = svc().with_rate_limit(3);
+        let statuses: Vec<_> = (0..5)
+            .map(|_| String::from_utf8_lossy(&s.handle(token_request())[9..12]).into_owned())
+            .collect();
+        assert_eq!(statuses, ["200", "200", "200", "429", "429"]);
+        let log: Vec<_> = s.audit_log().iter().map(|a| (a.op, a.status)).collect();
+        assert_eq!(&log[3..], [("rate-limited", 429), ("rate-limited", 429)]);
+    }
+
+    #[test]
+    fn without_a_limit_nothing_is_refused() {
+        let s = svc();
+        assert!((0..200).all(|_| s.handle(token_request()).starts_with(b"HTTP/1.1 200")));
+    }
+
+    #[test]
+    fn the_audit_sink_sees_every_operation_once_with_a_timestamp_and_no_secrets() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let s = svc().with_audit_sink(move |a| sink.lock().unwrap().push(a.clone()));
+        let out = String::from_utf8(s.handle(token_request())).unwrap();
+        let token =
+            serde_json::from_str::<Value>(out.split("\r\n\r\n").nth(1).unwrap()).unwrap()["token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        let _ = s.handle(b"GET /v1/stores/nope HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter().map(|a| (a.op, a.status)).collect::<Vec<_>>(),
+            [("token", 200), ("unauthorized", 401)]
+        );
+        assert!(seen.iter().all(|a| a.ts_ms > 1_700_000_000_000));
+        assert!(!format!("{seen:?}").contains(&token));
+        assert_eq!(s.audit_log().len(), 2);
     }
 }
 

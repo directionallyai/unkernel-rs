@@ -4,7 +4,8 @@
     python3 -I rootfs/host_probe.py <unkernel-rs binary> <rootfs-std-aarch64.erofs>
 
 Checks: aarch64, Alpine 3.22, 100 KB of stdin, exit status, 3 MB of output, python3, open egress to the host's own
-loopback service (--net --allow-lan), a timeout that kills the command's children. Exit status 1 on any failure.
+loopback service (--net --allow-lan), a timeout that kills the command's children, the host key service
+(`--key-service`: wrap/unwrap/names from the guest, nothing else reachable, keys not in the guest, audit file). Exit status 1 on any failure.
 """
 import json
 import platform
@@ -97,6 +98,65 @@ if not failures:
     check("timeout is reported", "timed out" in str(r.get("error", "")), r)
     r = call({"cmd": "kill -0 $(cat /tmp/pid) 2>/dev/null; echo rc=$?"})
     check("the timed-out command's child is gone", "rc=1" in r.get("stdout", ""), r)
+# The host's key service (`--key-service`): a guest wraps and unwraps a data key at 169.254.169.254, nothing else is
+# reachable, the keys never reach the guest, and the audit file records the operations without them.
+if not failures:
+    import base64
+    import os
+    import tempfile
+
+    master = "ab" * 32
+    audit = os.path.join(tempfile.mkdtemp(), "keysvc-audit.jsonl")
+    env = dict(os.environ, PROBE_KEYS=json.dumps({"acme/app": f"1:{master}"}))
+    kp = subprocess.Popen([binary, "serve", "--cpus", "2", "--mem", "512", "--distro-file", image,
+                           "--key-service", "PROBE_KEYS", "--key-service-audit", audit],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    script = r"""
+import base64, json, os, urllib.request
+B = "http://169.254.169.254"
+def call(method, path, body=None, token=None):
+    h = {"Authorization": "Bearer " + token} if token else {}
+    r = urllib.request.Request(B + path, data=json.dumps(body).encode() if body is not None else None, method=method, headers=h)
+    return json.load(urllib.request.urlopen(r, timeout=10))
+tok = call("PUT", "/v1/token")["token"]
+dek = os.urandom(32); aad = base64.b64encode(b"object").decode()
+w = call("POST", "/v1/stores/acme/app/wrap", {"aad": aad, "dek": base64.b64encode(dek).decode()}, tok)
+u = call("POST", "/v1/stores/acme/app/unwrap", {"aad": aad, "wrapped": w["wrapped"]}, tok)
+n = call("POST", "/v1/stores/acme/app/names/encrypt", {"items": [{"aad": "", "pt": base64.b64encode(b"repos").decode()}]}, tok)
+back = call("POST", "/v1/stores/acme/app/names/decrypt", {"items": [{"aad": "", "ct": n["items"][0]}]}, tok)
+try:
+    urllib.request.urlopen("http://1.1.1.1", timeout=3); out = "egress open"
+except Exception:
+    out = "egress denied"
+print("KEYSVC", base64.b64decode(u["dek"]) == dek, base64.b64decode(back["items"][0]) == b"repos", out, "PROBE_KEYS" in os.environ)
+"""
+    kp.stdin.write(json.dumps({"id": 1, "program": "python3", "args": ["-c", script], "timeout_ms": 120000}) + "\n")
+    kp.stdin.flush()
+    got = {}
+    while True:
+        line = kp.stdout.readline()
+        if not line:
+            break
+        data = json.loads(line)
+        if data.get("id") == 1 and "event" not in data:
+            got = data
+            break
+    out = got.get("stdout", "").strip()
+    check("key service: wrap, unwrap and names work; other egress is denied; keys not in the guest",
+          out == "KEYSVC True True egress denied False", got)
+    try:
+        kp.stdin.write(json.dumps({"shutdown": True}) + "\n")
+        kp.stdin.flush()
+        kp.wait(10)
+    except Exception:
+        kp.kill()
+    try:
+        text = open(audit, encoding="utf-8").read()
+        ops = [json.loads(l)["op"] for l in text.splitlines()]
+        check("key service audit file lists the operations and no key material",
+              ops[:1] == ["token"] and "wrap" in ops and "unwrap" in ops and master not in text, ops)
+    except OSError as e:
+        check("key service audit file lists the operations and no key material", False, e)
 # Informational timings (never fail the probe): per-command latency in the booted guest, then a fresh
 # `bench` process to show whether the compiled kernel is reused and what a warm start costs.
 if not failures:

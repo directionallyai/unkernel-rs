@@ -202,6 +202,11 @@ unkernel-rs exec --sandbox --sinkhole --time-warp --audit -- wget -qO- https://e
 # Host-side secret injection (guest only sees UK_SECRET_* placeholder; real value injected in HTTPS headers)
 unkernel-rs exec --sandbox --secret GITHUB_TOKEN@api.github.com -- sh -c 'wget -qO- --header="Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user'
 
+# Host key service for encrypted-at-rest guests: the guest wraps/unwraps per-object data keys and encrypts object names at
+# http://169.254.169.254 and never holds a master key. All other egress stays denied unless you enable it too.
+# KEYS='{"acme/app": "1:<64 hex>,2:<64 hex>"}'  (generation:key, highest generation wraps new keys)
+KEYS='{"acme/app": "1:'$(openssl rand -hex 32)'"}' unkernel-rs exec --key-service KEYS --key-service-audit keys.jsonl --key-service-rate 600 -- python3 app.py
+
 # Persistent sparse 4 GiB ext4 overlay disk + immutable COW snapshot reuse
 unkernel-rs exec --sandbox --net --allow-host alpinelinux.org \
   --disk ./state.ext4 -u root -- apk add --no-cache jq

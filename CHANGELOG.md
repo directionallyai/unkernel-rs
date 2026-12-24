@@ -2,6 +2,10 @@
 
 Notable changes to `unkernel-rs`. Full commit history and compare links are available on [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
+## [Unreleased]
+
+- **Host key service for encrypted-at-rest guests (`--key-service ENV_VAR`):** The guest reaches an HTTP service at `169.254.169.254` (answered in memory by the host, no socket, works with all other egress denied). A program in the guest makes a random data key per object, encrypts the object itself, and asks the host to **wrap**/**unwrap** that key (bound to the object name, the store and the key generation, AES-256-GCM) or to encrypt/decrypt object **names** (deterministic AES-256-SIV, batched). Master keys stay in the host process: `ENV_VAR` holds `{"<store id>": "1:<64 hex>,2:<64 hex>"}`, the highest generation wraps new keys and older ones still unwrap. Session tokens (IMDSv2-style), `--key-service-audit FILE` (JSON lines without key material), `--key-service-rate N` (HTTP 429 past N requests a minute). Library: `unkernel_rs::keysvc`, `NetConfig::key_service`.
+
 ## [v0.14.0] - 2026-12-23
 
 - **Host-side secret injection & response scrubbing (`--secret`):** Pass `[NAME=]ENV_VAR@host[,host2]` so the guest only sees a random `UK_SECRET_*` placeholder. Real secrets are injected on the host into allowed HTTPS request headers (including `Authorization: Basic` for `git push`), blocked on plaintext HTTP / disallowed hosts / URLs / bodies, and scrubbed length-preservingly from upstream responses.

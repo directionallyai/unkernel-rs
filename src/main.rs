@@ -187,6 +187,18 @@ struct CommonVmArgs {
     #[arg(long = "key-service", value_name = "ENV_VAR")]
     key_service: Option<String>,
 
+    /// Append one JSON line per key-service operation (time, operation, store, key generation, status; never keys) to FILE
+    #[arg(
+        long = "key-service-audit",
+        value_name = "FILE",
+        requires = "key_service"
+    )]
+    key_service_audit: Option<PathBuf>,
+
+    /// Answer at most N key-service requests per minute; more get HTTP 429
+    #[arg(long = "key-service-rate", value_name = "N", requires = "key_service")]
+    key_service_rate: Option<u32>,
+
     /// Zero-egress fake-internet 200-OK sinkhole: resolve all DNS locally and answer HTTP/HTTPS with 200 OK while auditing payloads
     #[arg(long)]
     sinkhole: bool,
@@ -329,8 +341,34 @@ impl CommonVmArgs {
 
         let key_service = match &self.key_service {
             Some(var) => {
-                let svc = unkernel_rs::keysvc::key_service_from_env(var)
+                let mut svc = unkernel_rs::keysvc::key_service_from_env(var)
                     .map_err(|e| wasmtime::format_err!("--key-service: {e}"))?;
+                if let Some(n) = self.key_service_rate {
+                    svc = svc.with_rate_limit(n);
+                }
+                if let Some(path) = &self.key_service_audit {
+                    let mut options = std::fs::OpenOptions::new();
+                    options.create(true).append(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt as _;
+                        options.mode(0o600);
+                    }
+                    let file = std::sync::Mutex::new(options.open(path).map_err(|e| {
+                        wasmtime::format_err!("--key-service-audit {}: {e}", path.display())
+                    })?);
+                    svc = svc.with_audit_sink(move |a| {
+                        use std::io::Write as _;
+                        let line = serde_json::json!({
+                            "ts_ms": a.ts_ms, "op": a.op, "store": a.store,
+                            "generation": a.generation, "status": a.status,
+                        });
+                        if let Ok(mut f) = file.lock() {
+                            let _ = writeln!(f, "{line}");
+                        }
+                    });
+                }
+                let svc = std::sync::Arc::new(svc);
                 Some(unkernel_rs::net::HttpService(std::sync::Arc::new(
                     move |req: &[u8]| svc.handle(req),
                 )))
