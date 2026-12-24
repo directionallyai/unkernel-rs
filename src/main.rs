@@ -367,6 +367,7 @@ impl CommonVmArgs {
                 mitm_tls: self.mitm_tls || !secret_bindings.is_empty(),
                 mitm_insecure_upstream: self.mitm_insecure_upstream,
                 secrets: secret_bindings,
+                key_service: None,
             },
             switch: None,
             net_device: None,

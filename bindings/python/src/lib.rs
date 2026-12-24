@@ -158,6 +158,7 @@ fn build_net_config(
         mitm_tls,
         mitm_insecure_upstream,
         secrets: Vec::new(),
+        key_service: None,
     })
 }
 

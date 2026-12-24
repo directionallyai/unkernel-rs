@@ -8,6 +8,7 @@ pub mod fs9p;
 pub mod host;
 pub mod jit;
 mod kernel_wait;
+pub mod keysvc;
 pub mod kwpatch;
 pub mod kwtty;
 mod limits;

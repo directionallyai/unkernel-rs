@@ -3030,3 +3030,95 @@ fn mapped_ram_snapshot_restores_state_privately_and_leaves_the_file_unchanged() 
     }
     assert!(RamSnapshot::load_mapped(&bad, &cfg).is_err());
 }
+
+#[test]
+fn guest_wraps_and_unwraps_keys_through_the_link_local_key_service() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use unkernel_rs::keysvc::{KeyService, StoreKeys};
+    use unkernel_rs::net::HttpService;
+
+    let keys = StoreKeys::parse(&format!("1:{},2:{}", "11".repeat(32), "22".repeat(32))).unwrap();
+    let svc = Arc::new(KeyService::new(HashMap::from([(
+        "acme/app".to_string(),
+        keys,
+    )])));
+    let handler = svc.clone();
+    // Needs an image with python3 (the machines image); the stock alpine image has none.
+    let Ok(image) = std::env::var("UNKERNEL_TEST_DISTRO_FILE") else {
+        eprintln!("skipping: set UNKERNEL_TEST_DISTRO_FILE to an image with python3");
+        return;
+    };
+    let mut cfg = test_vm_config();
+    cfg.distro_file = Some(image.into());
+    cfg.net = NetConfig {
+        enabled: true,
+        // the strictest egress policy: the service must still answer
+        deny_all_egress: true,
+        key_service: Some(HttpService(Arc::new(move |req: &[u8]| handler.handle(req)))),
+        ..NetConfig::default()
+    };
+    let vm = Vm::boot(cfg).expect("boot VM with the key service");
+
+    let script = r#"
+import base64, json, os, urllib.request, urllib.error
+B = "http://169.254.169.254"
+def call(method, path, body=None, token=None):
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(B + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+assert call("GET", "/v1/stores/acme/app")[0] == 401, "a bare GET must not work"
+s, t = call("PUT", "/v1/token"); assert s == 200, (s, t)
+tok = t["token"]
+s, info = call("GET", "/v1/stores/acme/app", token=tok); assert (s, info["generation"]) == (200, 2), (s, info)
+dek = os.urandom(32)
+aad = base64.b64encode(b"object-1").decode()
+s, w = call("POST", "/v1/stores/acme/app/wrap", {"aad": aad, "dek": base64.b64encode(dek).decode()}, tok)
+assert (s, w["generation"]) == (200, 2), (s, w)
+s, u = call("POST", "/v1/stores/acme/app/unwrap", {"aad": aad, "wrapped": w["wrapped"]}, tok)
+assert s == 200 and base64.b64decode(u["dek"]) == dek, (s, u)
+bad = base64.b64encode(b"object-2").decode()
+assert call("POST", "/v1/stores/acme/app/unwrap", {"aad": bad, "wrapped": w["wrapped"]}, tok)[0] == 403
+print("KEYSVC_OK")
+"#;
+    let mut opts = ExecOptions::shell("python3 /tmp/keysvc_probe.py 2>&1; echo RC=$?");
+    let put = vm
+        .exec(&ExecOptions::shell(format!(
+            "cat > /tmp/keysvc_probe.py <<'PYEOF'\n{script}\nPYEOF"
+        )))
+        .expect("write probe");
+    assert_eq!(put.exit_code, Some(0), "{}", put.stderr_lossy());
+    opts.user = None;
+    let out = vm.exec(&opts).expect("run probe");
+    let text = out.stdout_lossy();
+    assert!(
+        text.contains("KEYSVC_OK") && text.contains("RC=0"),
+        "{text}"
+    );
+
+    // nothing from the exchange reached anything but the service's own record
+    let ops: Vec<_> = svc.audit_log().iter().map(|a| (a.op, a.status)).collect();
+    assert!(
+        ops.contains(&("wrap", 200))
+            && ops.contains(&("unwrap", 200))
+            && ops.contains(&("unwrap", 403)),
+        "{ops:?}"
+    );
+
+    // any other link-local address or port is still denied
+    let denied = vm
+        .exec(&ExecOptions::shell(
+            "wget -q -T 2 -O - http://169.254.169.254:8080/ 2>&1; echo RC=$?",
+        ))
+        .expect("other port");
+    assert!(
+        !denied.stdout_lossy().contains("RC=0"),
+        "{}",
+        denied.stdout_lossy()
+    );
+}

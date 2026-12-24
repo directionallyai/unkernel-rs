@@ -108,6 +108,9 @@ const INBOUND_FORWARD_LIMIT: usize = 64;
 const INBOUND_FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SINKHOLE_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 const SINKHOLE_MAX_CAPTURE: usize = 65_536;
+/// The link-local address (and port) where a guest finds the host's key service, like a cloud metadata endpoint.
+pub const KEYSVC_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
+pub const KEYSVC_PORT: u16 = 80;
 const SINKHOLE_RESP_BODY: &[u8] = b"{\"status\":\"ok\",\"sinkhole\":true}\n";
 
 fn sinkhole_http_response() -> Vec<u8> {
@@ -151,6 +154,9 @@ struct SinkholeSession {
     chunked: bool,
     responded: bool,
     last_rx: Instant,
+    /// When set, a complete plain-HTTP request is answered by this responder instead of the sinkhole's canned
+    /// reply, and the request is not captured for the audit log (it may carry keys).
+    service: Option<HttpService>,
 }
 
 impl SinkholeSession {
@@ -172,7 +178,14 @@ impl SinkholeSession {
             chunked: false,
             responded: false,
             last_rx: Instant::now(),
+            service: None,
         }
+    }
+
+    fn for_service(ip_addr: Ipv4Addr, proc_info: Option<ProcInfo>, service: HttpService) -> Self {
+        let mut s = Self::new(None, ip_addr, proc_info, None);
+        s.service = Some(service);
+        s
     }
 
     fn update_http_framing(&mut self) {
@@ -349,8 +362,13 @@ impl SinkholeSession {
                 self.update_http_framing();
                 if fin || self.is_http_complete() || self.buf.len() >= SINKHOLE_MAX_CAPTURE {
                     self.responded = true;
-                    step.captured = Some((self.domain.clone(), std::mem::take(&mut self.buf)));
-                    step.to_guest = sinkhole_http_response();
+                    let request = std::mem::take(&mut self.buf);
+                    if let Some(svc) = &self.service {
+                        step.to_guest = (svc.0)(&request);
+                    } else {
+                        step.captured = Some((self.domain.clone(), request));
+                        step.to_guest = sinkhole_http_response();
+                    }
                     step.close_after = true;
                 }
             }
@@ -459,6 +477,19 @@ impl PortForward {
     }
 }
 
+/// A host-side HTTP responder: gets one complete request, returns one complete response. Never audited by payload.
+#[derive(Clone)]
+pub struct HttpService(pub Arc<HttpHandler>);
+
+/// Takes one complete HTTP request and returns one complete HTTP response.
+pub type HttpHandler = dyn Fn(&[u8]) -> Vec<u8> + Send + Sync;
+
+impl std::fmt::Debug for HttpService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpService(..)")
+    }
+}
+
 /// Egress network configuration for the guest VM (air-gapped by default).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -496,6 +527,10 @@ pub struct NetConfig {
     /// Never serialized into `.uksnap` snapshots.
     #[serde(skip)]
     pub secrets: Vec<SecretBinding>,
+    /// Answer HTTP requests to `KEYSVC_IP:KEYSVC_PORT` inside the host with this responder (no host socket, works
+    /// whatever the egress policy says). Never serialized.
+    #[serde(skip)]
+    pub key_service: Option<HttpService>,
 }
 
 type RaiseIrqFn = Arc<dyn Fn() + Send + Sync>;
@@ -1414,8 +1449,15 @@ impl NetStack {
                 .find(|(ip, _, expires)| *ip == dst_ip && *expires > Instant::now())
                 .map(|(_, n, _)| n.clone());
 
+            // The host's key service is answered in memory (no host socket), whatever the egress policy is.
+            let keysvc = self
+                .cfg
+                .key_service
+                .clone()
+                .filter(|_| dst_ip == u32::from(KEYSVC_IP) && dport == KEYSVC_PORT);
+
             // Enforce SSRF / LAN block and static domain allowlist BEFORE opening any host socket!
-            if !self.is_ip_allowed(dst_ip) {
+            if keysvc.is_none() && !self.is_ip_allowed(dst_ip) {
                 if let Some(mon) = &self.monitor {
                     let ip_addr = Ipv4Addr::from(dst_ip);
                     let decision = if !self.cfg.allow_lan && is_non_public_ipv4(ip_addr)
@@ -1471,7 +1513,18 @@ impl NetStack {
                 return;
             };
             let now = Instant::now();
-            let sinkhole_session = if self.cfg.sinkhole {
+            let virtual_decision = if keysvc.is_some() {
+                "keysvc"
+            } else {
+                "sinkhole"
+            };
+            let sinkhole_session = if let Some(svc) = keysvc {
+                Some(SinkholeSession::for_service(
+                    Ipv4Addr::from(dst_ip),
+                    init_proc.clone(),
+                    svc,
+                ))
+            } else if self.cfg.sinkhole {
                 Some(SinkholeSession::new(
                     domain.clone(),
                     Ipv4Addr::from(dst_ip),
@@ -1530,14 +1583,14 @@ impl NetStack {
                 inner.tcp.insert(key, conn.clone());
             }
 
-            if self.cfg.sinkhole {
+            if conn.lock().unwrap().sinkhole.is_some() {
                 if let Some(mon) = &self.monitor {
                     mon.emit(AuditEvent::NetConnect {
                         ts_ms: now_unix_ms(),
                         ip: Ipv4Addr::from(dst_ip).to_string(),
                         domain,
                         port: dport,
-                        decision: "sinkhole".to_string(),
+                        decision: virtual_decision.to_string(),
                         proc: init_proc,
                     });
                 }
@@ -3560,6 +3613,75 @@ mod tests {
         assert!(stack.is_domain_allowed("sub.cdn.example"));
         assert!(stack.is_domain_allowed("exact.example"));
         assert!(!stack.is_domain_allowed("sub.exact.example"));
+        stack.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn key_service_answers_at_the_link_local_address_even_with_all_egress_denied()
+    -> std::io::Result<()> {
+        let svc = HttpService(Arc::new(|req: &[u8]| {
+            let mut out = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
+            let body = format!("saw {} bytes", req.len());
+            out.extend_from_slice(
+                format!("{}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+            );
+            out
+        }));
+        let stack = NetStack::new_with_tls(
+            NetConfig {
+                enabled: true,
+                deny_all_egress: true,
+                key_service: Some(svc),
+                ..Default::default()
+            },
+            vec![],
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )?;
+        let drive = |dst: Ipv4Addr, port: u16, gport: u16, req: &[u8]| -> (bool, String) {
+            let dst_ip = u32::from(dst);
+            let key = TcpKey {
+                gport,
+                dst_ip,
+                dst_port: port,
+            };
+            let mut syn = [0u8; 20];
+            syn[0..2].copy_from_slice(&gport.to_be_bytes());
+            syn[2..4].copy_from_slice(&port.to_be_bytes());
+            syn[12] = 5 << 4;
+            syn[13] = TCP_SYN;
+            stack.handle_tcp(&syn, dst_ip, 0, syn.len());
+            let conn = stack.inner.lock().unwrap().tcp.get(&key).cloned();
+            let Some(conn) = conn else {
+                while stack.recv_frame().is_some() {}
+                return (false, String::new());
+            };
+            assert!(conn.lock().unwrap().stream.is_none(), "no host socket");
+            let ack = conn.lock().unwrap().snd_nxt;
+            while stack.recv_frame().is_some() {}
+            stack.tcp_segment(&conn, 1, ack, TCP_ACK, 4096, req);
+            let mut rx = Vec::new();
+            while let Some(frame) = stack.recv_frame() {
+                if frame.len() > 54 {
+                    let hl = ((frame[34 + 12] >> 4) as usize) * 4;
+                    rx.extend_from_slice(&frame[34 + hl..]);
+                }
+            }
+            (true, String::from_utf8_lossy(&rx).into_owned())
+        };
+        let req = b"PUT /v1/token HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+        let (served, text) = drive(KEYSVC_IP, KEYSVC_PORT, 52001, req);
+        assert!(
+            served && text.contains(&format!("saw {} bytes", req.len())),
+            "got {text:?}"
+        );
+        // other addresses and other ports on the same address stay denied
+        assert!(!drive(KEYSVC_IP, 8080, 52002, req).0);
+        assert!(!drive(Ipv4Addr::new(169, 254, 169, 253), 80, 52003, req).0);
+        assert!(!drive(Ipv4Addr::new(1, 1, 1, 1), 80, 52004, req).0);
         stack.shutdown();
         Ok(())
     }
