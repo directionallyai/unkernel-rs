@@ -181,6 +181,12 @@ struct CommonVmArgs {
     #[arg(long = "secret")]
     secrets: Vec<String>,
 
+    /// Serve a host-side key service to the guest at http://169.254.169.254 (implies --net; with nothing else
+    /// enabled, all other egress is denied). ENV_VAR holds a JSON object `{"<store id>": "1:<64 hex>,2:<64 hex>"}`;
+    /// the keys stay in this process and the guest only ever sees wrapped per-object keys.
+    #[arg(long = "key-service", value_name = "ENV_VAR")]
+    key_service: Option<String>,
+
     /// Zero-egress fake-internet 200-OK sinkhole: resolve all DNS locally and answer HTTP/HTTPS with 200 OK while auditing payloads
     #[arg(long)]
     sinkhole: bool,
@@ -321,6 +327,17 @@ impl CommonVmArgs {
             );
         }
 
+        let key_service = match &self.key_service {
+            Some(var) => {
+                let svc = unkernel_rs::keysvc::key_service_from_env(var)
+                    .map_err(|e| wasmtime::format_err!("--key-service: {e}"))?;
+                Some(unkernel_rs::net::HttpService(std::sync::Arc::new(
+                    move |req: &[u8]| svc.handle(req),
+                )))
+            }
+            None => None,
+        };
+
         let explicit_egress = self.net
             || self.sinkhole
             || !self.allow_hosts.is_empty()
@@ -329,8 +346,9 @@ impl CommonVmArgs {
             || !secret_bindings.is_empty()
             || self.ask_net;
         let has_port_forwards = !port_forwards.is_empty();
-        let net_enabled = explicit_egress || has_port_forwards;
-        let deny_all_egress = has_port_forwards && !explicit_egress;
+        let has_key_service = key_service.is_some();
+        let net_enabled = explicit_egress || has_port_forwards || has_key_service;
+        let deny_all_egress = (has_port_forwards || has_key_service) && !explicit_egress;
 
         Ok(VmConfig {
             memory_mib: self.mem,
@@ -367,7 +385,7 @@ impl CommonVmArgs {
                 mitm_tls: self.mitm_tls || !secret_bindings.is_empty(),
                 mitm_insecure_upstream: self.mitm_insecure_upstream,
                 secrets: secret_bindings,
-                key_service: None,
+                key_service,
             },
             switch: None,
             net_device: None,

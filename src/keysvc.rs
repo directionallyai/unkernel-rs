@@ -221,6 +221,31 @@ fn gcm_aad(store: &str, generation: u32, aad: &[u8]) -> Vec<u8> {
     a
 }
 
+/// Build the service from an environment variable holding a JSON object `{"<store id>": "1:<64 hex>,2:<64 hex>"}`
+/// (the format of [`StoreKeys::parse`]). The value stays in this process; it is never passed to the guest.
+pub fn key_service_from_env(var: &str) -> Result<std::sync::Arc<KeyService>, String> {
+    let text = std::env::var(var).map_err(|_| format!("{var} is not set"))?;
+    key_service_from_json(&text).map_err(|e| format!("{var}: {e}"))
+}
+
+/// [`key_service_from_env`] on the text itself.
+pub fn key_service_from_json(text: &str) -> Result<std::sync::Arc<KeyService>, String> {
+    let map: HashMap<String, String> = serde_json::from_str(text)
+        .map_err(|e| format!("not a JSON object of store id to key list: {e}"))?;
+    if map.is_empty() {
+        return Err("lists no store".to_string());
+    }
+    let mut stores = HashMap::new();
+    for (id, spec) in map {
+        if id.is_empty() || id.contains([',', '\0']) {
+            return Err(format!("invalid store id {id:?}"));
+        }
+        let keys = StoreKeys::parse(&spec).map_err(|e| format!("store {id:?}: {e}"))?;
+        stores.insert(id, keys);
+    }
+    Ok(std::sync::Arc::new(KeyService::new(stores)))
+}
+
 impl KeyService {
     #[must_use]
     pub fn new(stores: HashMap<String, StoreKeys>) -> Self {
@@ -870,6 +895,35 @@ mod interop {
             dek["dek"],
             e(&[9u8; 32]),
             "a key wrapped by walgit's LocalKeys must open here"
+        );
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn the_key_service_config_is_validated() {
+        let k = "11".repeat(32);
+        let ok = format!(r#"{{"acme/app": "1:{k},2:{k}", "other": "1:{k}"}}"#);
+        assert!(key_service_from_json(&ok).is_ok());
+        for bad in [
+            "".to_string(),
+            "[]".to_string(),
+            "{}".to_string(),
+            r#"{"x": "zz"}"#.to_string(),
+            format!(r#"{{"": "1:{k}"}}"#),
+            format!(r#"{{"a,b": "1:{k}"}}"#),
+            format!(r#"{{"x": "0:{k}"}}"#),
+            r#"{"x": 5}"#.to_string(),
+        ] {
+            assert!(key_service_from_json(&bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            key_service_from_env("UNKERNEL_RS_TEST_SURELY_UNSET_VAR")
+                .err()
+                .is_some_and(|e| e.contains("is not set"))
         );
     }
 }
