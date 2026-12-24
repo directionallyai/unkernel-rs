@@ -816,3 +816,60 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod interop {
+    use super::*;
+
+    // Vectors shared with walgit's `LocalKeys` (walgit-store tests/sealed.rs, module `interop`): same two master keys,
+    // store "acme/app". The first two were produced here and open there; WALGIT_WRAPPED was produced there.
+    const NAME_CT: &str = "5WydQVKceGciLltu2d4ROFH8ORM=";
+    const WRAPPED: &str =
+        "AAAAApA4OjRODFILK1D/+CuD/JTi+WFrTKzjpKVdCKISo7qsQqkBF3hbVgHaFg74K8Su7HEXL62lioqWePk3iA==";
+    const WALGIT_WRAPPED: &str =
+        "AAAAAmhWhxo3XyheEcuS5aWTJp1eqR8hrlErjBo6kUlr40VrsL+rJqxXu2t6OZgnA3MpBX5bnldVLWs7dQejDw==";
+
+    fn call(s: &KeyService, tok: &str, path: &str, body: Value) -> Value {
+        let b = body.to_string();
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\nAuthorization: Bearer {tok}\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
+        );
+        let out = String::from_utf8(s.handle(raw.as_bytes())).unwrap();
+        serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn matches_walgits_local_keys_byte_for_byte() {
+        let keys =
+            StoreKeys::parse(&format!("1:{},2:{}", "11".repeat(32), "22".repeat(32))).unwrap();
+        let s = KeyService::new(HashMap::from([("acme/app".to_string(), keys)]));
+        let t = s.new_token().unwrap();
+        let e = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let names = call(
+            &s,
+            &t,
+            "/v1/stores/acme/app/names/encrypt",
+            json!({"items":[{"aad": e(b"repos/"), "pt": e(b"acme")}]}),
+        );
+        assert_eq!(names["items"][0], NAME_CT);
+        let dek = call(
+            &s,
+            &t,
+            "/v1/stores/acme/app/unwrap",
+            json!({"aad": e(b"object-1"), "wrapped": WRAPPED}),
+        );
+        assert_eq!(dek["dek"], e(&[7u8; 32]));
+        let dek = call(
+            &s,
+            &t,
+            "/v1/stores/acme/app/unwrap",
+            json!({"aad": e(b"object-2"), "wrapped": WALGIT_WRAPPED}),
+        );
+        assert_eq!(
+            dek["dek"],
+            e(&[9u8; 32]),
+            "a key wrapped by walgit's LocalKeys must open here"
+        );
+    }
+}
