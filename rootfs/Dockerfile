@@ -5,6 +5,23 @@
 # (`kwroot`) and names it from usr/lib/kw-distro; busybox provides /sbin/init. Same package set as local-vm-worker's rootfs-std.
 #
 #   docker buildx build -f rootfs/Dockerfile --output type=local,dest=out rootfs   ->  out/rootfs-std-aarch64.erofs
+# walgit (https://github.com/tobi/walgit, the sealed-store fork at a pinned commit): a git server that keeps its
+# repositories in an object store and seals every object client-side. Cross-compiled for the guest (aarch64 musl, static,
+# stripped, about 12 MB brotli) at /usr/bin/walgit. Nothing aarch64 is executed to build it.
+FROM rust:1-bookworm AS walgit
+ARG WALGIT_REPO=https://github.com/directionallyai/walgit
+ARG WALGIT_REF=88da6ad40336ca4425ac18cdcd5e2128c51c6634
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends protobuf-compiler python3-pip git ca-certificates \
+ && pip install --break-system-packages --quiet ziglang && cargo install cargo-zigbuild --locked --quiet
+RUN git init -q /src && cd /src && git remote add origin "$WALGIT_REPO" && git fetch -q --depth 1 origin "$WALGIT_REF" \
+ && git checkout -q FETCH_HEAD && [ "$(git rev-parse HEAD)" = "$WALGIT_REF" ]
+WORKDIR /src
+# walgit pins its toolchain (rust-toolchain.toml); rustup picks it up here.
+RUN rustup target add aarch64-unknown-linux-musl
+ENV CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols
+RUN cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p walgit-cli \
+ && install -D target/aarch64-unknown-linux-musl/release/walgit /out/walgit
+
 ARG ALPINE_IMAGE=alpine:3.22
 FROM ${ALPINE_IMAGE} AS build
 ARG SOURCE_DATE_EPOCH=1788613323
@@ -16,6 +33,7 @@ RUN set -e; mkdir -p /rt/etc/apk/keys; cp /usr/share/apk/keys/aarch64/* /rt/etc/
       alpine-baselayout alpine-release alpine-keys apk-tools busybox musl-utils ca-certificates-bundle \
       python3 py3-pip jq curl git sqlite bash coreutils findutils grep sed gawk diffutils less file >/dev/null; \
     apk --root /rt --arch aarch64 info -v 2>/dev/null | sort > /packages-std-aarch64.txt
+COPY --from=walgit /out/walgit /rt/usr/bin/walgit
 RUN set -e; cd /rt; \
     for a in $(/bin/busybox --list-full); do [ -e "$a" ] || ln -s /bin/busybox "$a"; done; \
     mkdir -p proc sys dev run tmp root home var work; echo lvx > etc/hostname; \

@@ -95,6 +95,8 @@ if not failures:
     check("python3 and sqlite3 run", r.get("stdout", "").strip() == "1", r)
     r = call({"cmd": f"wget -qO- -T10 http://10.0.2.2:{port}/ 2>&1 | head -c 20"})
     check("guest reaches a service on the host (gateway 10.0.2.2)", "ok" in r.get("stdout", ""), r)
+    r = call({"cmd": "walgit --version; git --version"})
+    check("the image has walgit and a recent git", "walgit" in r.get("stdout", "") and r.get("exit_code") == 0, r)
     r = call({"cmd": "(sleep 300 & echo $! > /tmp/pid; sleep 300)", "timeout_ms": 3000})
     check("timeout is reported", "timed out" in str(r.get("error", "")), r)
     r = call({"cmd": "kill -0 $(cat /tmp/pid) 2>/dev/null; echo rc=$?"})
