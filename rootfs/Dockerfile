@@ -5,6 +5,8 @@
 # (`kwroot`) and names it from usr/lib/kw-distro; busybox provides /sbin/init. Same package set as local-vm-worker's rootfs-std.
 #
 #   docker buildx build -f rootfs/Dockerfile --output type=local,dest=out rootfs   ->  out/rootfs-std-aarch64.erofs
+ARG ALPINE_IMAGE=alpine:3.22
+
 # walgit (https://github.com/tobi/walgit, the sealed-store fork at a pinned commit): a git server that keeps its
 # repositories in an object store and seals every object client-side. Cross-compiled for the guest (aarch64 musl, static,
 # stripped, about 12 MB brotli) at /usr/bin/walgit. Nothing aarch64 is executed to build it.
@@ -22,7 +24,6 @@ ENV CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols
 RUN cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p walgit-cli \
  && install -D target/aarch64-unknown-linux-musl/release/walgit /out/walgit
 
-ARG ALPINE_IMAGE=alpine:3.22
 FROM ${ALPINE_IMAGE} AS build
 ARG SOURCE_DATE_EPOCH=1788613323
 ARG MIRROR=https://dl-cdn.alpinelinux.org/alpine/v3.22
