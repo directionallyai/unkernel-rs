@@ -1,0 +1,57 @@
+# Cross-compile walgit (the sealed-store fork, pinned commit) for the guest (aarch64 musl) and report its size
+# raw, stripped and compressed (brotli, xz, zstd). Measurement only: nothing is published.
+name: walgit size
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "directionallyai/walgit commit"
+        default: "88da6ad"
+
+permissions:
+  contents: read
+
+jobs:
+  size:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out walgit
+        uses: actions/checkout@v4
+        with:
+          repository: directionallyai/walgit
+          ref: ${{ inputs.ref }}
+          path: walgit
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler brotli xz-utils zstd
+          pip install --user ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-unknown-linux-musl
+          cargo install cargo-zigbuild --locked
+      - name: Build
+        working-directory: walgit
+        run: cargo zigbuild --release --target aarch64-unknown-linux-musl -p walgit-cli
+      - name: Sizes
+        working-directory: walgit
+        run: |
+          bin=target/aarch64-unknown-linux-musl/release/walgit
+          ls -l "$bin"
+          file "$bin" || true
+          cp "$bin" ../walgit-stripped
+          aarch64-linux-gnu-strip ../walgit-stripped 2>/dev/null || strip --strip-all ../walgit-stripped 2>/dev/null || python3 -m ziglang objcopy --strip-all ../walgit-stripped || true
+          cd ..
+          {
+            echo "### walgit aarch64-musl size ($(git -C walgit rev-parse --short HEAD))"
+            echo
+            echo "| form | bytes |"
+            echo "|---|---|"
+            echo "| raw build | $(stat -c %s walgit/$bin) |"
+            echo "| stripped | $(stat -c %s walgit-stripped) |"
+            echo "| stripped + brotli -q 11 | $(brotli -q 11 -c walgit-stripped | wc -c) |"
+            echo "| stripped + xz -9e | $(xz -9e -c walgit-stripped | wc -c) |"
+            echo "| stripped + zstd -19 | $(zstd -19 -c walgit-stripped | wc -c) |"
+            echo "| raw + brotli -q 11 | $(brotli -q 11 -c walgit/$bin | wc -c) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
