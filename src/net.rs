@@ -111,6 +111,11 @@ const SINKHOLE_MAX_CAPTURE: usize = 65_536;
 /// The link-local address (and port) where a guest finds the host's key service, like a cloud metadata endpoint.
 pub const KEYSVC_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 pub const KEYSVC_PORT: u16 = 80;
+/// Same address, this port: the host's object-store proxy (it adds the credentials the guest never holds).
+pub const STORE_PROXY_PORT: u16 = 9000;
+/// Largest request (an upload) the store proxy accepts in one piece.
+pub const STORE_PROXY_MAX_REQUEST: usize = 96 * 1024 * 1024;
+const KEYSVC_MAX_REQUEST: usize = SINKHOLE_MAX_CAPTURE;
 const SINKHOLE_RESP_BODY: &[u8] = b"{\"status\":\"ok\",\"sinkhole\":true}\n";
 
 fn sinkhole_http_response() -> Vec<u8> {
@@ -138,6 +143,8 @@ struct SinkholeStep {
     close_after: bool,
     sni_event: Option<String>,
     captured: Option<(Option<String>, Vec<u8>)>,
+    /// A complete request for a host service: run it on a worker thread and stream the answer back.
+    service_request: Option<(HttpService, Vec<u8>)>,
 }
 
 /// Socket-free in-memory HTTP/HTTPS sinkhole responder that drives `rustls::ServerConnection`
@@ -157,6 +164,8 @@ struct SinkholeSession {
     /// When set, a complete plain-HTTP request is answered by this responder instead of the sinkhole's canned
     /// reply, and the request is not captured for the audit log (it may carry keys).
     service: Option<HttpService>,
+    /// Most request bytes kept for one connection (the sinkhole captures 64 KiB; a storage proxy needs whole bodies).
+    max_request: usize,
 }
 
 impl SinkholeSession {
@@ -179,12 +188,19 @@ impl SinkholeSession {
             responded: false,
             last_rx: Instant::now(),
             service: None,
+            max_request: SINKHOLE_MAX_CAPTURE,
         }
     }
 
-    fn for_service(ip_addr: Ipv4Addr, proc_info: Option<ProcInfo>, service: HttpService) -> Self {
+    fn for_service(
+        ip_addr: Ipv4Addr,
+        proc_info: Option<ProcInfo>,
+        service: HttpService,
+        max_request: usize,
+    ) -> Self {
         let mut s = Self::new(None, ip_addr, proc_info, None);
         s.service = Some(service);
+        s.max_request = max_request;
         s
     }
 
@@ -217,23 +233,23 @@ impl SinkholeSession {
             let body = &self.buf[end..];
             body.starts_with(b"0\r\n\r\n") || body.windows(7).any(|w| w == b"\r\n0\r\n\r\n")
         } else {
-            self.buf.len() >= end + self.content_len.min(SINKHOLE_MAX_CAPTURE - end)
+            self.buf.len() >= end + self.content_len.min(self.max_request.saturating_sub(end))
         }
     }
 
-    fn append_capped(buf: &mut Vec<u8>, data: &[u8]) {
-        let room = SINKHOLE_MAX_CAPTURE.saturating_sub(buf.len());
+    fn append_capped(buf: &mut Vec<u8>, data: &[u8], cap: usize) {
+        let room = cap.saturating_sub(buf.len());
         if room > 0 {
             buf.extend_from_slice(&data[..data.len().min(room)]);
         }
     }
 
-    fn drain_tls_plaintext(tls: &mut rustls::ServerConnection, buf: &mut Vec<u8>) {
+    fn drain_tls_plaintext(tls: &mut rustls::ServerConnection, buf: &mut Vec<u8>, cap: usize) {
         let mut tmp = [0u8; 4096];
         loop {
             match tls.reader().read(&mut tmp) {
                 Ok(0) => break,
-                Ok(n) => Self::append_capped(buf, &tmp[..n]),
+                Ok(n) => Self::append_capped(buf, &tmp[..n], cap),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
             }
@@ -249,11 +265,12 @@ impl SinkholeSession {
             self.last_rx = Instant::now();
         }
 
+        let cap = self.max_request;
         let mut tls_initial: Option<Vec<u8>> = None;
         let mut entered_plain_from_detect = false;
 
         if matches!(self.mode, SinkholeMode::Detect) {
-            Self::append_capped(&mut self.buf, data);
+            Self::append_capped(&mut self.buf, data, cap);
             if self.buf.is_empty() {
                 if fin {
                     self.mode = SinkholeMode::Plain;
@@ -326,15 +343,14 @@ impl SinkholeSession {
                         step.close_after = true;
                         return step;
                     }
-                    Self::drain_tls_plaintext(tls, &mut self.buf);
+                    Self::drain_tls_plaintext(tls, &mut self.buf, cap);
                     if n == 0 {
                         break;
                     }
                 }
                 let eff_domain = eff_domain.clone();
                 self.update_http_framing();
-                let ready =
-                    fin || self.is_http_complete() || self.buf.len() >= SINKHOLE_MAX_CAPTURE;
+                let ready = fin || self.is_http_complete() || self.buf.len() >= cap;
                 if let SinkholeMode::Tls { tls, .. } = &mut self.mode {
                     if ready && (!tls.is_handshaking() || fin) {
                         self.responded = true;
@@ -357,19 +373,20 @@ impl SinkholeSession {
             }
             SinkholeMode::Plain => {
                 if !entered_plain_from_detect {
-                    Self::append_capped(&mut self.buf, data);
+                    Self::append_capped(&mut self.buf, data, cap);
                 }
                 self.update_http_framing();
-                if fin || self.is_http_complete() || self.buf.len() >= SINKHOLE_MAX_CAPTURE {
+                if fin || self.is_http_complete() || self.buf.len() >= cap {
                     self.responded = true;
                     let request = std::mem::take(&mut self.buf);
                     if let Some(svc) = &self.service {
-                        step.to_guest = (svc.0)(&request);
+                        // Answered on a worker thread (it may call out to a store), then streamed back.
+                        step.service_request = Some((svc.clone(), request));
                     } else {
                         step.captured = Some((self.domain.clone(), request));
                         step.to_guest = sinkhole_http_response();
+                        step.close_after = true;
                     }
-                    step.close_after = true;
                 }
             }
             SinkholeMode::Detect => {}
@@ -531,6 +548,10 @@ pub struct NetConfig {
     /// whatever the egress policy says). Never serialized.
     #[serde(skip)]
     pub key_service: Option<HttpService>,
+    /// Answer HTTP requests to `KEYSVC_IP:STORE_PROXY_PORT` with this responder, which forwards them to an object
+    /// store with credentials only the host holds. Like the key service it works whatever the egress policy says.
+    #[serde(skip)]
+    pub store_proxy: Option<HttpService>,
 }
 
 type RaiseIrqFn = Arc<dyn Fn() + Send + Sync>;
@@ -1450,11 +1471,23 @@ impl NetStack {
                 .map(|(_, n, _)| n.clone());
 
             // The host's key service is answered in memory (no host socket), whatever the egress policy is.
-            let keysvc = self
-                .cfg
-                .key_service
-                .clone()
-                .filter(|_| dst_ip == u32::from(KEYSVC_IP) && dport == KEYSVC_PORT);
+            let keysvc = if dst_ip == u32::from(KEYSVC_IP) {
+                match dport {
+                    KEYSVC_PORT => self
+                        .cfg
+                        .key_service
+                        .clone()
+                        .map(|s| (s, KEYSVC_MAX_REQUEST)),
+                    STORE_PROXY_PORT => self
+                        .cfg
+                        .store_proxy
+                        .clone()
+                        .map(|s| (s, STORE_PROXY_MAX_REQUEST)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
             // Enforce SSRF / LAN block and static domain allowlist BEFORE opening any host socket!
             if keysvc.is_none() && !self.is_ip_allowed(dst_ip) {
@@ -1518,11 +1551,12 @@ impl NetStack {
             } else {
                 "sinkhole"
             };
-            let sinkhole_session = if let Some(svc) = keysvc {
+            let sinkhole_session = if let Some((svc, max_request)) = keysvc {
                 Some(SinkholeSession::for_service(
                     Ipv4Addr::from(dst_ip),
                     init_proc.clone(),
                     svc,
+                    max_request,
                 ))
             } else if self.cfg.sinkhole {
                 Some(SinkholeSession::new(
@@ -1680,13 +1714,65 @@ impl NetStack {
         });
     }
 
+    /// Run a host service's handler off the network threads, then stream its answer to the guest, waiting whenever
+    /// the guest's send buffer is full, and close the connection.
+    fn run_service_request(
+        self: &Arc<Self>,
+        conn: &Arc<Mutex<TcpConn>>,
+        service: HttpService,
+        request: Vec<u8>,
+    ) {
+        let stack = self.clone();
+        let conn_for_error = conn.clone();
+        let conn = conn.clone();
+        let spawned = std::thread::Builder::new()
+            .name("net-service".into())
+            .spawn(move || {
+                let answer = (service.0)(&request);
+                drop(request);
+                let mut sent = 0;
+                while sent < answer.len() {
+                    {
+                        let mut c = conn.lock().unwrap();
+                        if c.state == TcpState::Closed {
+                            return;
+                        }
+                        if c.sendq.len() < SNDBUF_HIGH {
+                            let end = (sent + 16_384).min(answer.len());
+                            c.bytes_rx += (end - sent) as u64;
+                            if !c.enqueue(&answer[sent..end]) {
+                                drop(c);
+                                stack.reject_conn(&conn);
+                                return;
+                            }
+                            sent = end;
+                            stack.flush_locked(&mut c);
+                            continue;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let mut c = conn.lock().unwrap();
+                if c.state != TcpState::Closed {
+                    c.remote_eof = true;
+                    stack.flush_locked(&mut c);
+                }
+            });
+        if spawned.is_err() {
+            self.reject_conn(&conn_for_error);
+        }
+    }
+
     fn apply_sinkhole_step(
-        &self,
+        self: &Arc<Self>,
         conn: &Arc<Mutex<TcpConn>>,
         key: TcpKey,
         proc_info: Option<ProcInfo>,
         step: SinkholeStep,
     ) {
+        if let Some((service, request)) = step.service_request {
+            self.run_service_request(conn, service, request);
+        }
         if let Some(sni) = step.sni_event
             && let Some(mon) = &self.monitor
         {
@@ -2907,7 +2993,7 @@ impl NetStack {
         }
     }
 
-    fn tick_timers(&self) {
+    fn tick_timers(self: &Arc<Self>) {
         let now = Instant::now();
         let conns: Vec<Arc<Mutex<TcpConn>>> =
             { self.inner.lock().unwrap().tcp.values().cloned().collect() };
@@ -3663,12 +3749,17 @@ mod tests {
             let ack = conn.lock().unwrap().snd_nxt;
             while stack.recv_frame().is_some() {}
             stack.tcp_segment(&conn, 1, ack, TCP_ACK, 4096, req);
+            // The answer is produced on a worker thread; wait for it.
             let mut rx = Vec::new();
-            while let Some(frame) = stack.recv_frame() {
-                if frame.len() > 54 {
-                    let hl = ((frame[34 + 12] >> 4) as usize) * 4;
-                    rx.extend_from_slice(&frame[34 + hl..]);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while rx.is_empty() && Instant::now() < deadline {
+                while let Some(frame) = stack.recv_frame() {
+                    if frame.len() > 54 {
+                        let hl = ((frame[34 + 12] >> 4) as usize) * 4;
+                        rx.extend_from_slice(&frame[34 + hl..]);
+                    }
                 }
+                std::thread::sleep(Duration::from_millis(5));
             }
             (true, String::from_utf8_lossy(&rx).into_owned())
         };

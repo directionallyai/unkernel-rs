@@ -199,6 +199,14 @@ struct CommonVmArgs {
     #[arg(long = "key-service-rate", value_name = "N", requires = "key_service")]
     key_service_rate: Option<u32>,
 
+    /// Serve a host-side object-store proxy to the guest at http://169.254.169.254:9000 (implies --net; with nothing
+    /// else enabled, all other egress is denied). ENV_VAR holds JSON `{"endpoint", "region", "bucket", "prefix"?,
+    /// "access_key_id", "secret_access_key", "session_token"?}`. The guest speaks path-style S3 without credentials;
+    /// the host checks the bucket and prefix, signs with its own credentials and forwards. The credentials never
+    /// enter the guest.
+    #[arg(long = "store-proxy", value_name = "ENV_VAR")]
+    store_proxy: Option<String>,
+
     /// Zero-egress fake-internet 200-OK sinkhole: resolve all DNS locally and answer HTTP/HTTPS with 200 OK while auditing payloads
     #[arg(long)]
     sinkhole: bool,
@@ -384,7 +392,15 @@ impl CommonVmArgs {
             || !secret_bindings.is_empty()
             || self.ask_net;
         let has_port_forwards = !port_forwards.is_empty();
-        let has_key_service = key_service.is_some();
+        let store_proxy = match &self.store_proxy {
+            Some(var) => Some(
+                unkernel_rs::storeproxy::store_proxy_from_env(var)
+                    .map_err(|e| wasmtime::format_err!("--store-proxy: {e}"))?
+                    .into_service(),
+            ),
+            None => None,
+        };
+        let has_key_service = key_service.is_some() || store_proxy.is_some();
         let net_enabled = explicit_egress || has_port_forwards || has_key_service;
         let deny_all_egress = (has_port_forwards || has_key_service) && !explicit_egress;
 
@@ -424,6 +440,7 @@ impl CommonVmArgs {
                 mitm_insecure_upstream: self.mitm_insecure_upstream,
                 secrets: secret_bindings,
                 key_service,
+                store_proxy,
             },
             switch: None,
             net_device: None,

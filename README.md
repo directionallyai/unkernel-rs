@@ -205,7 +205,12 @@ unkernel-rs exec --sandbox --secret GITHUB_TOKEN@api.github.com -- sh -c 'wget -
 # Host key service for encrypted-at-rest guests: the guest wraps/unwraps per-object data keys and encrypts object names at
 # http://169.254.169.254 and never holds a master key. All other egress stays denied unless you enable it too.
 # KEYS='{"acme/app": "1:<64 hex>,2:<64 hex>"}'  (generation:key, highest generation wraps new keys)
+
 KEYS='{"acme/app": "1:'$(openssl rand -hex 32)'"}' unkernel-rs exec --key-service KEYS --key-service-audit keys.jsonl --key-service-rate 600 -- python3 app.py
+
+# An unauthenticated S3 endpoint for the guest at http://169.254.169.254:9000; the host holds the credentials,
+# serves one bucket (and prefix) and signs the requests itself:
+STORE='{"endpoint":"https://s3.eu-west-1.amazonaws.com","region":"eu-west-1","bucket":"my-bucket","prefix":"app/","access_key_id":"...","secret_access_key":"..."}' unkernel-rs exec --store-proxy STORE -- python3 app.py -- python3 app.py
 
 # Persistent sparse 4 GiB ext4 overlay disk + immutable COW snapshot reuse
 unkernel-rs exec --sandbox --net --allow-host alpinelinux.org \

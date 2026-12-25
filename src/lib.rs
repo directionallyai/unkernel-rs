@@ -19,6 +19,7 @@ pub mod oci;
 mod ram_map;
 pub mod sandbox;
 mod snapshot;
+pub mod storeproxy;
 pub mod switch;
 pub mod tls_inspect;
 pub mod vmi;

@@ -5,7 +5,8 @@
 
 Checks: aarch64, Alpine 3.22, 100 KB of stdin, exit status, 3 MB of output, python3, open egress to the host's own
 loopback service (--net --allow-lan), a timeout that kills the command's children, the host key service
-(`--key-service`: wrap/unwrap/names from the guest, nothing else reachable, keys not in the guest, audit file). Exit status 1 on any failure.
+(`--key-service`: wrap/unwrap/names from the guest, nothing else reachable, keys not in the guest, audit file),
+the host object-store proxy (`--store-proxy`: unauthenticated S3 from the guest, signed with the host's credentials, one bucket and prefix). Exit status 1 on any failure.
 """
 import json
 import platform
@@ -157,6 +158,116 @@ print("KEYSVC", base64.b64decode(u["dek"]) == dek, base64.b64decode(back["items"
               ops[:1] == ["token"] and "wrap" in ops and "unwrap" in ops and master not in text, ops)
     except OSError as e:
         check("key service audit file lists the operations and no key material", False, e)
+# The host's object-store proxy (`--store-proxy`): a guest speaks unauthenticated path-style S3 to 169.254.169.254:9000,
+# the host signs with its own credentials, only the configured bucket is reachable, and nothing else is.
+if not failures:
+    import hashlib
+    import http.server
+    import os
+    import threading
+
+    stored, seen_auth = {}, []
+
+    class Stub(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body=b"", extra=()):
+            self.send_response(code)
+            for k, v in extra:
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_PUT(self):
+            seen_auth.append(self.headers.get("Authorization", ""))
+            data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            stored[self.path] = data
+            self._send(200, b"", [("ETag", '"x"')])
+
+        def do_GET(self):
+            seen_auth.append(self.headers.get("Authorization", ""))
+            if self.path in stored:
+                self._send(200, stored[self.path])
+            else:
+                self._send(404, b"<Error><Code>NoSuchKey</Code></Error>")
+
+        def do_HEAD(self):
+            seen_auth.append(self.headers.get("Authorization", ""))
+            data = stored.get(self.path)
+            if data is None:
+                self._send(404)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+
+    stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    secret = "PROBESECRETvalue1234567890abcdefghijklmn"
+    env = dict(os.environ, PROBE_STORE=json.dumps({
+        "endpoint": f"http://127.0.0.1:{stub.server_address[1]}", "region": "us-east-1", "bucket": "probe",
+        "prefix": "app/", "access_key_id": "PROBEKEY", "secret_access_key": secret}))
+    sp = subprocess.Popen([binary, "serve", "--cpus", "2", "--mem", "512", "--distro-file", image,
+                           "--store-proxy", "PROBE_STORE"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    script = r"""
+import hashlib, os, urllib.error, urllib.request
+B = "http://169.254.169.254:9000"
+def call(method, path, data=None, headers=None):
+    h = {"Authorization": "AWS4-HMAC-SHA256 Credential=GUESTKEY/20260101/us-east-1/s3/aws4_request"}
+    h.update(headers or {})
+    r = urllib.request.Request(B + path, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(r, timeout=60) as resp:
+            return resp.status, resp.read(), {k.lower(): v for k, v in resp.headers.items()}
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), {}
+blob = os.urandom(3 * 1024 * 1024 + 17)
+put = call("PUT", "/probe/app/blob", blob, {"Content-Type": "application/octet-stream"})
+got = call("GET", "/probe/app/blob")
+head = call("HEAD", "/probe/app/blob")
+other = call("GET", "/otherbucket/app/blob")[0]
+outside = call("GET", "/probe/elsewhere/blob")[0]
+acl = call("GET", "/probe/app/blob?acl")[0]
+try:
+    urllib.request.urlopen("http://1.1.1.1", timeout=3); egress = "open"
+except Exception:
+    egress = "denied"
+env = "".join(f"{k}={v}" for k, v in os.environ.items())
+print("STORE", put[0], got[0], hashlib.sha256(got[1]).digest() == hashlib.sha256(blob).digest(),
+      head[2].get("content-length") == str(len(blob)), other, outside, acl, egress,
+      "PROBESECRET" in env or "PROBEKEY" in env)
+"""
+    sp.stdin.write(json.dumps({"id": 1, "program": "python3", "args": ["-c", script], "timeout_ms": 240000}) + "\n")
+    sp.stdin.flush()
+    got = {}
+    while True:
+        line = sp.stdout.readline()
+        if not line:
+            break
+        data = json.loads(line)
+        if data.get("id") == 1 and "event" not in data:
+            got = data
+            break
+    out = got.get("stdout", "").strip()
+    check("store proxy: a 3 MiB object round-trips unauthenticated; other buckets, prefixes and sub-resources and "
+          "other egress are denied; credentials not in the guest",
+          out == "STORE 200 200 True True 403 403 403 denied False", got)
+    check("store proxy signs with the host's credentials and never forwards the guest's",
+          bool(seen_auth) and all("Credential=PROBEKEY/" in a for a in seen_auth)
+          and not any("GUESTKEY" in a or secret in a for a in seen_auth), seen_auth[:2])
+    try:
+        sp.stdin.write(json.dumps({"shutdown": True}) + "\n")
+        sp.stdin.flush()
+        sp.wait(10)
+    except Exception:
+        sp.kill()
+    stub.shutdown()
 # Informational timings (never fail the probe): per-command latency in the booted guest, then a fresh
 # `bench` process to show whether the compiled kernel is reused and what a warm start costs.
 if not failures:
