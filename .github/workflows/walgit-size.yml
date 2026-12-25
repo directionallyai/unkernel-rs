@@ -34,6 +34,10 @@ jobs:
           cargo install cargo-zigbuild --locked
       - name: Build
         working-directory: walgit
+        env:
+          # What a shipped guest binary would use: no debug info, symbols stripped by the linker step.
+          CARGO_PROFILE_RELEASE_DEBUG: "false"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
         run: cargo zigbuild --release --target aarch64-unknown-linux-musl -p walgit-cli
       - name: Sizes
         working-directory: walgit
@@ -42,17 +46,15 @@ jobs:
           ls -l "$bin"
           file "$bin" || true
           cp "$bin" ../walgit-stripped
-          aarch64-linux-gnu-strip ../walgit-stripped 2>/dev/null || strip --strip-all ../walgit-stripped 2>/dev/null || python3 -m ziglang objcopy --strip-all ../walgit-stripped || true
           cd ..
           {
             echo "### walgit aarch64-musl size ($(git -C walgit rev-parse --short HEAD))"
             echo
             echo "| form | bytes |"
             echo "|---|---|"
-            echo "| raw build | $(stat -c %s walgit/$bin) |"
-            echo "| stripped | $(stat -c %s walgit-stripped) |"
+            echo "| build (strip=symbols, no debug) | $(stat -c %s walgit/$bin) |"
             echo "| stripped + brotli -q 11 | $(brotli -q 11 -c walgit-stripped | wc -c) |"
             echo "| stripped + xz -9e | $(xz -9e -c walgit-stripped | wc -c) |"
             echo "| stripped + zstd -19 | $(zstd -19 -c walgit-stripped | wc -c) |"
-            echo "| raw + brotli -q 11 | $(brotli -q 11 -c walgit/$bin | wc -c) |"
+            echo "| + brotli -q 5 (fast) | $(brotli -q 5 -c walgit-stripped | wc -c) |"
           } | tee -a "$GITHUB_STEP_SUMMARY"
