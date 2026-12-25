@@ -29,7 +29,8 @@ jobs:
           sudo apt-get install -y -qq protobuf-compiler brotli xz-utils zstd
           pip install --user ziglang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          rustup target add aarch64-unknown-linux-musl
+          # walgit pins its own toolchain (rust-toolchain.toml): add the target to that one
+          (cd walgit && rustup target add aarch64-unknown-linux-musl)
           cargo install cargo-zigbuild --locked
       - name: Build
         working-directory: walgit
