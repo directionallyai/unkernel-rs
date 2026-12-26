@@ -24,19 +24,20 @@ ENV CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols
 RUN cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p walgit-cli \
  && install -D target/aarch64-unknown-linux-musl/release/walgit /out/walgit
 
-# git-lazy-mount (https://github.com/mohsen1/git-lazy-mount, MIT/Apache-2.0, pinned commit): mounts a git remote over FUSE
-# without cloning it; files are fetched as they are read. Built with fuser's pure-Rust mount (no libfuse3), so it is one
-# static aarch64 musl binary (about 1.5 MB) at /usr/bin/git-lazy-mount. Not --locked: the fuser feature change edits Cargo.lock.
+# git-lazy-mount (MIT/Apache-2.0): mounts a git remote over FUSE without cloning it; files are fetched as they are read.
+# Built from our fork (https://github.com/directionallyai/git-lazy-mount, branch lazy-return, pinned commit; upstream is
+# mohsen1/git-lazy-mount): the mount returns at once and sets up in the background (`git-lazy-mount status --wait`), and a
+# directory's blobs are fetched in one batch. fuser's pure-Rust mount (no libfuse3) is in the fork's manifest, so the result is
+# one static aarch64 musl binary (about 1.5 MB) at /usr/bin/git-lazy-mount.
 FROM rust:1-bookworm AS lazymount
-ARG GLM_REPO=https://github.com/mohsen1/git-lazy-mount
-ARG GLM_REF=ecb969a95fdfe714b69e28d3df07292f238a52fd
+ARG GLM_REPO=https://github.com/directionallyai/git-lazy-mount
+ARG GLM_REF=9bb118116cef1da11cc70568935783a32a5052eb
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip git ca-certificates pkg-config \
  && pip install --break-system-packages --quiet ziglang && cargo install cargo-zigbuild --locked --quiet
 RUN git init -q /src && cd /src && git remote add origin "$GLM_REPO" && git fetch -q --depth 1 origin "$GLM_REF" \
  && git checkout -q FETCH_HEAD && [ "$(git rev-parse HEAD)" = "$GLM_REF" ]
 WORKDIR /src
-RUN sed -i 's/^fuser = "0.14"$/fuser = { version = "0.14", default-features = false }/' Cargo.toml \
- && grep -q 'default-features = false' Cargo.toml && rustup target add aarch64-unknown-linux-musl
+RUN grep -q 'default-features = false' Cargo.toml && rustup target add aarch64-unknown-linux-musl
 ENV CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols
 RUN cargo zigbuild --release --target aarch64-unknown-linux-musl -p glm-cli --features fuse \
  && install -D target/aarch64-unknown-linux-musl/release/git-lazy-mount /out/git-lazy-mount

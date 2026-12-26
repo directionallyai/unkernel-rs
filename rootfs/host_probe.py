@@ -99,6 +99,8 @@ if not failures:
     check("the image has walgit and a recent git", "walgit" in r.get("stdout", "") and r.get("exit_code") == 0, r)
     r = call({"cmd": "git-lazy-mount --help | head -3; ls -l /dev/fuse"})
     check("the image has git-lazy-mount and /dev/fuse", "git-lazy-mount" in r.get("stdout", "") and "/dev/fuse" in r.get("stdout", "") and r.get("exit_code") == 0, r)
+    r = call({"cmd": "git-lazy-mount --help 2>&1 | grep -c -E '^ +status|--wait'"})
+    check("git-lazy-mount is the fork (lazy return: `status`, `--wait`)", r.get("stdout", "").strip() not in ("", "0") and r.get("exit_code") == 0, r)
     r = call({"cmd": "(sleep 300 & echo $! > /tmp/pid; sleep 300)", "timeout_ms": 3000})
     check("timeout is reported", "timed out" in str(r.get("error", "")), r)
     r = call({"cmd": "kill -0 $(cat /tmp/pid) 2>/dev/null; echo rc=$?"})
