@@ -12,7 +12,7 @@ ARG ALPINE_IMAGE=alpine:3.22
 # stripped, about 12 MB brotli) at /usr/bin/walgit. Nothing aarch64 is executed to build it.
 FROM rust:1-bookworm AS walgit
 ARG WALGIT_REPO=https://github.com/directionallyai/walgit
-ARG WALGIT_REF=88da6ad40336ca4425ac18cdcd5e2128c51c6634
+ARG WALGIT_REF=5bb564a892e43a84dc8f1462ac0ddde9e4b28daa
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends protobuf-compiler libprotobuf-dev python3-pip git ca-certificates \
  && pip install --break-system-packages --quiet ziglang && cargo install cargo-zigbuild --locked --quiet
 RUN git init -q /src && cd /src && git remote add origin "$WALGIT_REPO" && git fetch -q --depth 1 origin "$WALGIT_REF" \

@@ -97,6 +97,8 @@ if not failures:
     check("guest reaches a service on the host (gateway 10.0.2.2)", "ok" in r.get("stdout", ""), r)
     r = call({"cmd": "walgit --version; git --version"})
     check("the image has walgit and a recent git", "walgit" in r.get("stdout", "") and r.get("exit_code") == 0, r)
+    r = call({"cmd": "grep -a -c bucket_prefix /usr/bin/walgit"})
+    check("walgit knows `store.bucket_prefix` (a plain key prefix under encryption)", r.get("stdout", "").strip() not in ("", "0"), r)
     r = call({"cmd": "git-lazy-mount --help | head -3; ls -l /dev/fuse"})
     check("the image has git-lazy-mount and /dev/fuse", "git-lazy-mount" in r.get("stdout", "") and "/dev/fuse" in r.get("stdout", "") and r.get("exit_code") == 0, r)
     r = call({"cmd": "git-lazy-mount --help 2>&1 | grep -c -E '^ +status|--wait'"})
